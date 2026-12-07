@@ -17,7 +17,7 @@ device on your LAN — transcoding the audio for you.
   Your SIP phone                 jiofiber-sip-proxy                 Jio IMS (VoLTE core)
   ──────────────                 ──────────────────                 ────────────────────
   SIP over UDP        ◄───────►   back-to-back UA    ◄──────────►   SIP over IPv6 + TLS
-  audio: PCMU/G.711   ◄───────►   transcode audio    ◄──────────►   audio: AMR-WB / AMR-NB
+  audio: PCMU/G.711   ◄───────►   transcode audio    ◄──────────►   audio: EVS / AMR-WB / AMR-NB
                                         │
                                    fetch + refresh
                                    credentials from Jio CCS/ACS
@@ -28,7 +28,7 @@ It runs in **two phases**:
 1. **Provisioning** *(automatic)* — impersonates your ONT to Jio's CCS and ACS servers
    to fetch your SIP credentials, and refreshes them when they rotate.
 2. **Bridge** — registers to IMS as your line and relays each call between your phone
-   (SIP/UDP, G.711) and IMS (SIP/TLS over IPv6, AMR-WB or AMR-NB), one active call at a time.
+   (SIP/UDP, G.711) and IMS (SIP/TLS over IPv6, EVS, AMR-WB or AMR-NB), one active call at a time.
 
 What Jio's IMS actually checks, and which parts of the ONT identity it ignores, is written up in
 [docs/IMS_REQUIREMENTS.md](docs/IMS_REQUIREMENTS.md).
@@ -196,11 +196,14 @@ starting (see [Troubleshooting](#troubleshooting)).
 
 ### Native build
 
-Install Rust, Clang/libclang, pkg-config, and the AMR codec dev libraries
+Install Rust, Clang/libclang, pkg-config, curl, unzip, and the AMR codec dev libraries
 (`libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libssl-dev` on Debian;
-`opencore-amr vo-amrwbenc` via Homebrew). Then:
+`opencore-amr vo-amrwbenc` via Homebrew). The EVS codec is compiled from the 3GPP reference
+code, which is not in this repository: `scripts/fetch-evs.sh` downloads it (checksum-pinned)
+into `third_party/evs/c-code`. Then:
 
 ```sh
+scripts/fetch-evs.sh
 cargo build --release --locked
 set -a; . ./sip.env; set +a          # load sip.env into the environment
 ./target/release/jiofiber-sip-proxy
@@ -285,7 +288,8 @@ discovers from the ONT and applies config live (no restart).
 | `TLS_INSECURE` | `0` | Set `1` to skip IMS TLS certificate validation (for private/self-signed ISP endpoints) |
 | `SIP_DEBUG_REGISTER` | — | Set `1` to log outgoing `REGISTER` messages (includes identities and Digest auth) |
 | `SIP_DEBUG` | — | Set `1` to log every SIP message on the IMS leg, both directions (includes identities and Digest auth) |
-| `AMR_WB` | `1` | AMR-WB (HD voice) on the IMS leg: calls are offered as AMR-WB + PCMU, and AMR-NB is accepted when IMS offers it. Set `0` to offer AMR-NB + PCMU |
+| `EVS` | `1` | EVS (HD+ voice) on the IMS leg, offered first. Set `0` to leave it out |
+| `AMR_WB` | `1` | AMR-WB (HD voice) on the IMS leg: calls are offered as EVS + AMR-WB + PCMU, and AMR-NB is accepted when IMS offers it. Set `0` to offer AMR-NB in place of AMR-WB |
 
 > The SIP instance id in the Contact is the device token — derived from `DEVICE_SERIAL`,
 > or taken from `DEVICE_TOKEN` if you set it.
@@ -350,6 +354,11 @@ generated at build time by `bindgen`:
 - **OpenCORE AMR-NB** (`libopencore-amrnb`) — AMR-NB encoder and decoder. Ships as `libopencore-amrnb.so.0`.
 - **OpenCORE AMR-WB** (`libopencore-amrwb`) — AMR-WB decoder. Ships as `libopencore-amrwb.so.0`.
 - **VisualOn AMR-WB encoder** (`libvo-amrwbenc`) — AMR-WB encoder. Ships as `libvo-amrwbenc.so.0`.
+- **3GPP EVS reference code** (TS 26.443, floating point) — EVS encoder and decoder, compiled
+  into the binary from source fetched by `scripts/fetch-evs.sh`, through the wrapper in
+  `evs/shim.c`. The code is 3GPP's; EVS is also covered by patents licensed through pools
+  such as Via LA and VoiceAge EVS. Whether a license is needed for your use is yours to
+  check. `EVS=0` turns EVS off at runtime, but it is still built in.
 
 **Rust crates (direct):** `tokio` (async runtime), `reqwest`+rustls (CCS/ACS HTTPS),
 `native-tls`/`tokio-native-tls` (IMS SIP TLS — the P-CSCF needs a legacy OpenSSL cipher),

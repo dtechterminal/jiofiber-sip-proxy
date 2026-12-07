@@ -163,6 +163,8 @@ pub struct Network {
     pub debug_sip: bool,
     /// Offer and accept AMR-WB on the IMS leg (`AMR_WB`, default on; `AMR_WB=0` turns it off).
     pub amr_wb: bool,
+    /// Offer and accept EVS (HD+) on the IMS leg (`EVS`, default on; `EVS=0` turns it off).
+    pub evs: bool,
 }
 
 impl Network {
@@ -186,6 +188,7 @@ impl Network {
             debug_register: optional("SIP_DEBUG_REGISTER").as_deref() == Some("1"),
             debug_sip: optional("SIP_DEBUG").as_deref() == Some("1"),
             amr_wb: optional("AMR_WB").as_deref() != Some("0"),
+            evs: optional("EVS").as_deref() != Some("0"),
         })
     }
 }

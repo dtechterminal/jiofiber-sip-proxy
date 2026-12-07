@@ -3,11 +3,14 @@ FROM rust:1.95-bookworm AS build
 ARG TARGETARCH
 RUN test "$TARGETARCH" = amd64 \
     && apt-get update \
-    && apt-get install -y --no-install-recommends clang libclang-dev libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libssl-dev pkg-config \
+    && apt-get install -y --no-install-recommends clang libclang-dev libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libssl-dev pkg-config curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY scripts/fetch-evs.sh ./scripts/
+RUN scripts/fetch-evs.sh
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY evs ./evs
 COPY src ./src
 RUN cargo build --locked --release --target x86_64-unknown-linux-gnu \
     && for lib in libopencore-amrnb.so.0 libopencore-amrwb.so.0 libvo-amrwbenc.so.0; do \

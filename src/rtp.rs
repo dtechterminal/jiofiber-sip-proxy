@@ -11,7 +11,10 @@ use anyhow::{Context, Result};
 use tokio::{net::UdpSocket, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
-use crate::sdp::{ALL_MODES, Codec, Description, Side};
+use crate::{
+    evs::{self, EvsDecoder, EvsEncoder},
+    sdp::{ALL_MODES, Codec, Description, Side},
+};
 
 #[allow(non_upper_case_globals, non_camel_case_types, dead_code)]
 mod ffi {
@@ -305,13 +308,55 @@ impl Resampler {
     }
 }
 
+enum Decoder {
+    Amr(AmrDecoder),
+    Evs(EvsDecoder),
+}
+
+impl Decoder {
+    fn new(codec: Codec) -> Result<Option<Self>> {
+        Ok(match codec {
+            Codec::Evs { hf_only, .. } => Some(Self::Evs(EvsDecoder::new(hf_only)?)),
+            _ => Variant::of(codec)
+                .map(AmrDecoder::new)
+                .transpose()?
+                .map(Self::Amr),
+        })
+    }
+}
+
+enum Encoder {
+    Amr(AmrEncoder),
+    Evs(EvsEncoder),
+}
+
+impl Encoder {
+    fn new(codec: Codec) -> Result<Option<Self>> {
+        Ok(match codec {
+            Codec::Evs { hf_only, .. } => {
+                let rate = codec.evs_rate().context("no EVS rate to send")?;
+                let band = if codec.evs_band() == 0 {
+                    evs::Band::Narrow
+                } else {
+                    evs::Band::Wide
+                };
+                Some(Self::Evs(EvsEncoder::new(rate, band, hf_only)?))
+            }
+            _ => Variant::of(codec)
+                .map(AmrEncoder::new)
+                .transpose()?
+                .map(Self::Amr),
+        })
+    }
+}
+
 /// One media direction that needs decoding: audio is decoded to PCM, resampled to the
 /// destination rate and re-encoded in 20 ms frames on a continuous destination timeline.
 struct Pipe {
     from: Codec,
     to: Codec,
-    decoder: Option<AmrDecoder>,
-    encoder: Option<AmrEncoder>,
+    decoder: Option<Decoder>,
+    encoder: Option<Encoder>,
     resampler: Option<Resampler>,
     pcm: Vec<i16>,
     start: u32,
@@ -332,8 +377,8 @@ impl Pipe {
         Ok(Self {
             from,
             to,
-            decoder: Variant::of(from).map(AmrDecoder::new).transpose()?,
-            encoder: Variant::of(to).map(AmrEncoder::new).transpose()?,
+            decoder: Decoder::new(from)?,
+            encoder: Encoder::new(to)?,
             resampler: Resampler::new(from.clock(), to.clock()),
             pcm: Vec::new(),
             start: 0,
@@ -360,10 +405,15 @@ impl Pipe {
                 .chunks_exact(2)
                 .map(|pair| i16::from_be_bytes([pair[0], pair[1]]))
                 .collect(),
-            Codec::Amr { .. } | Codec::AmrWb { .. } => {
-                let decoded = self.decoder.as_mut()?.decode(packet.payload)?;
-                cmr = decoded.request;
-                decoded.pcm
+            Codec::Amr { .. } | Codec::AmrWb { .. } | Codec::Evs { .. } => {
+                match self.decoder.as_mut()? {
+                    Decoder::Amr(decoder) => {
+                        let decoded = decoder.decode(packet.payload)?;
+                        cmr = decoded.request;
+                        decoded.pcm
+                    }
+                    Decoder::Evs(decoder) => decoder.decode(packet.payload)?,
+                }
             }
         };
         let pcm = match &mut self.resampler {
@@ -401,14 +451,20 @@ impl Pipe {
                     .flat_map(|sample| sample.to_be_bytes())
                     .collect(),
                 Codec::Amr { modes } | Codec::AmrWb { modes } => {
-                    let encoder = self
-                        .encoder
-                        .as_mut()
-                        .expect("AMR destination has an encoder");
+                    let Some(Encoder::Amr(encoder)) = self.encoder.as_mut() else {
+                        unreachable!("AMR destination has an AMR encoder");
+                    };
                     let mode = encoder.variant.mode(modes, request);
                     let mut chunk = chunk.to_vec();
                     chunk.resize(encoder.variant.samples(), 0);
                     encoder.encode(&chunk, mode)
+                }
+                Codec::Evs { .. } => {
+                    let Some(Encoder::Evs(encoder)) = self.encoder.as_mut() else {
+                        unreachable!("EVS destination has an EVS encoder");
+                    };
+                    debug_assert_eq!(chunk.len(), evs::SAMPLES);
+                    encoder.encode(chunk)
                 }
             };
             out.push((self.marker, self.start, payload));
@@ -462,6 +518,10 @@ impl Stats {
 
 fn describe(codec: Codec) -> String {
     match codec {
+        Codec::Evs { .. } => match codec.evs_rate() {
+            Some(rate) => format!("EVS ({:.1} kbit/s sent)", f64::from(rate) / 1000.0),
+            None => "EVS".to_owned(),
+        },
         Codec::Amr { modes } | Codec::AmrWb { modes } if modes != ALL_MODES => {
             let modes = (0..9)
                 .filter(|mode| modes & (1 << mode) != 0)
@@ -1065,6 +1125,97 @@ mod tests {
             let ratio = level(tail, 16_000, image) / band;
             assert!(ratio < 0.01, "{image} Hz image at {ratio:.4}");
         }
+        Ok(())
+    }
+
+    fn evs(hf_only: bool) -> Codec {
+        Codec::Evs {
+            br: (59, 244),
+            bw: (0, 2),
+            hf_only,
+        }
+    }
+
+    #[test]
+    fn evs_round_trip_keeps_wideband_content() -> Result<()> {
+        let mut encoder = EvsEncoder::new(24_400, evs::Band::Wide, false)?;
+        let mut decoder = EvsDecoder::new(false)?;
+        let input = tone(16_000, &[700.0, 5_000.0], 50 * evs::SAMPLES, 12000.0);
+        let mut output = Vec::new();
+        for frame in input.chunks_exact(evs::SAMPLES) {
+            let payload = encoder.encode(frame);
+            // Compact format: 24.4 kbit/s is 488 bits, with no header.
+            assert_eq!(payload.len(), 61);
+            let pcm = decoder.decode(&payload).unwrap();
+            assert_eq!(pcm.len(), evs::SAMPLES);
+            output.extend(pcm);
+        }
+        let tail = &output[output.len() / 2..];
+        let reference = &input[input.len() / 2..];
+        for hz in [700.0, 5_000.0] {
+            let ratio = level(tail, 16_000, hz) / level(reference, 16_000, hz);
+            assert!(ratio > 0.5, "{hz} Hz kept at {ratio:.2}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evs_header_full_payloads_carry_a_toc_byte() -> Result<()> {
+        let mut encoder = EvsEncoder::new(13_200, evs::Band::Wide, true)?;
+        let speech = tone(16_000, &[700.0], evs::SAMPLES, 8000.0);
+        let payload = encoder.encode(&speech);
+        // ToC: EVS primary, frame type 4 (13.2 kbit/s), then 264 bits.
+        assert_eq!(payload.len(), 34);
+        assert_eq!(payload[0], 0x04);
+        for header_full in [true, false] {
+            let mut decoder = EvsDecoder::new(header_full)?;
+            assert_eq!(decoder.decode(&payload).unwrap().len(), evs::SAMPLES);
+        }
+        // A NO_DATA frame decodes to nothing; garbage does not decode.
+        assert_eq!(EvsDecoder::new(true)?.decode(&[0x0f]).unwrap().len(), 0);
+        assert!(EvsDecoder::new(false)?.decode(&[0x77; 3]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn l16_to_evs_sends_20_ms_compact_frames() -> Result<()> {
+        let mut pipe = Pipe::new(Codec::L16, evs(false))?;
+        let audio: Vec<u8> = tone(16_000, &[500.0], evs::SAMPLES, 8000.0)
+            .into_iter()
+            .flat_map(i16::to_be_bytes)
+            .collect();
+        let mut sent = Vec::new();
+        for ts in [0u32, 320] {
+            let bytes = packet(97, ts, &audio);
+            let output = pipe.push(&Packet::parse(&bytes).unwrap(), None).unwrap();
+            sent.extend(
+                output
+                    .packets
+                    .into_iter()
+                    .map(|(marker, ts, payload)| (marker, ts, payload.len())),
+            );
+        }
+        assert_eq!(sent, [(true, 0, 61), (false, 320, 61)]);
+        Ok(())
+    }
+
+    #[test]
+    fn evs_to_pcmu_rescales_timestamps() -> Result<()> {
+        let mut encoder = EvsEncoder::new(24_400, evs::Band::Wide, false)?;
+        let mut pipe = Pipe::new(evs(false), Codec::Pcmu)?;
+        let frame = encoder.encode(&tone(16_000, &[700.0], evs::SAMPLES, 8000.0));
+        let mut sent = Vec::new();
+        for ts in [3200u32, 3520] {
+            let bytes = packet(110, ts, &frame);
+            let output = pipe.push(&Packet::parse(&bytes).unwrap(), None).unwrap();
+            sent.extend(
+                output
+                    .packets
+                    .into_iter()
+                    .map(|(marker, ts, payload)| (marker, ts, payload.len())),
+            );
+        }
+        assert_eq!(sent, [(true, 3200, 160), (false, 3360, 160)]);
         Ok(())
     }
 

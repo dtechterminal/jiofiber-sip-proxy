@@ -1122,6 +1122,7 @@ mod tests {
             debug_register: false,
             debug_sip: false,
             amr_wb: true,
+            evs: true,
         };
         Ok((cfg, net))
     }

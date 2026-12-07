@@ -8,3 +8,6 @@ sip.env
 # Python bytecode from the reference scripts
 __pycache__/
 *.pyc
+
+# 3GPP EVS reference code, downloaded by scripts/fetch-evs.sh
+/third_party/
