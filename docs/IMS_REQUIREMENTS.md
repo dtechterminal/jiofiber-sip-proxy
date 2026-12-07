@@ -103,8 +103,10 @@ mid-call WB ↔ NB `UPDATE` (only seen with the test UA).
 ## What this means for the proxy
 
 - The ONT impersonation is **only required for provisioning** (CCS/ACS, to fetch the SIP credentials).
-  The SIP side does not have to look like a `JCOW414`. The User-Agent, `GPON` PANI,
-  `path,outbound,gruu` and the 600000-second Expires can all be dropped or changed on REGISTER without effect.
+  The SIP side does not have to look like a `JCOW414`. The User-Agent, `GPON` PANI and
+  `path,outbound,gruu` can be dropped from REGISTER without effect, so the proxy no longer sends them there.
+  (The 600000-second Expires is kept; 3600 works too.) The INVITE still carries the ONT User-Agent,
+  PANI and P-Preferred-Identity until removing them has been tested.
 - Keep the pre-emptive empty-nonce `Authorization` on the first REGISTER. Without it every REGISTER
   gets `483 … 16027`, which looks like a block but isn't one.
 - If you see `483 Too Many Hops - P - 16027`, check that the REGISTER carries an `Authorization` header

@@ -17,7 +17,7 @@ use tokio::{
 use tokio_native_tls::{TlsConnector, TlsStream};
 
 use crate::{
-    config::{Network, SipConfig, USER_AGENT},
+    config::{Network, SipConfig},
     digest,
     sip::{self, Endpoint, Frame, Message, StreamReader},
 };
@@ -273,10 +273,9 @@ impl Registration {
             format!("<{}>", contact_uri(&cfg.auth_user, endpoint.addr)),
         );
         msg.add(name, authorization);
+        // Jio's IMS accepts REGISTER without the ONT's User-Agent, `P-Access-Network-Info`
+        // or `Supported: path,outbound,gruu` (docs/IMS_REQUIREMENTS.md), so none are sent.
         msg.add("Expires", self.expiry.to_string());
-        msg.add("P-Access-Network-Info", "GPON");
-        msg.add("Supported", "path,outbound,gruu");
-        msg.add("User-Agent", USER_AGENT);
         self.pending = Some((msg.clone(), Instant::now() + Duration::from_secs(10)));
         msg
     }
@@ -425,9 +424,6 @@ mod tests {
                 "Authorization: Digest username=\"910000000000@ims.example.test\", realm=\"ims.example.test\", ",
                 "nonce=\"\", uri=\"sip:ims.example.test\", response=\"ffa982ba7b87e873fcdc0311085876f0\", algorithm=MD5\r\n",
                 "Expires: 600000\r\n",
-                "P-Access-Network-Info: GPON\r\n",
-                "Supported: path,outbound,gruu\r\n",
-                "User-Agent: JCOW414/JUICEJFV-1.3.31\r\n",
                 "Content-Length: 0\r\n\r\n",
             ),
             branch = branch,
