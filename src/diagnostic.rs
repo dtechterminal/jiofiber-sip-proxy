@@ -147,9 +147,19 @@ async fn wav(path: &Path, mut pcm: Vec<u8>) -> Result<()> {
         .context("writing call recording")
 }
 
-/// Places test calls on one IMS registration: the first call from the command line, then one
-/// for each `NUMBER [WAV_PATH]` line on stdin. Provisioning and registering once keeps Jio from
-/// throttling repeated logins. Returns when stdin closes, with the last call's result.
+/// What the session does next.
+enum Next {
+    Wait,
+    Call(String, PathBuf),
+    Answer(Message),
+    Quit,
+}
+
+/// Places test calls on one IMS registration: the first call from the command line (none
+/// when NUMBER is `-`), then one for each `NUMBER [WAV_PATH]` line on stdin. In between, it
+/// answers incoming calls the same way: melody, sweep, and a recording of the caller.
+/// Provisioning and registering once keeps Jio from throttling repeated logins. Returns when
+/// stdin closes, with the last call's result.
 pub async fn session(
     cfg: &SipConfig,
     net: &Network,
@@ -161,25 +171,34 @@ pub async fn session(
     let mut registration = Registration::new(cfg);
     registration.initial(cfg, &mut upstream).await?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut next = Some((number.to_owned(), recording.to_owned()));
+    let mut next = if number == "-" {
+        Next::Wait
+    } else {
+        Next::Call(number.to_owned(), recording.to_owned())
+    };
     let mut last = Ok(());
-    while let Some((number, recording)) = next {
-        last = call(
-            cfg,
-            net,
-            &mut upstream,
-            &mut registration,
-            &number,
-            &recording,
-        )
-        .await;
+    let mut incoming = 0;
+    loop {
+        match next {
+            Next::Quit => return last,
+            Next::Call(number, path) => {
+                last = call(cfg, net, &mut upstream, &mut registration, &number, &path).await;
+            }
+            Next::Answer(invite) => {
+                incoming += 1;
+                let path = recording.with_file_name(format!("incoming-{incoming}.wav"));
+                last = answer(cfg, net, &mut upstream, &mut registration, invite, &path).await;
+            }
+            Next::Wait => {}
+        }
         if let Err(error) = &last {
             eprintln!("Call failed: {error:#}");
         }
-        eprintln!("Still registered. Next call: a line with NUMBER [WAV_PATH] on stdin");
+        eprintln!(
+            "Registered and answering incoming calls. To call out: a line with NUMBER [WAV_PATH] on stdin"
+        );
         next = idle(cfg, &mut upstream, &mut registration, &mut lines, recording).await?;
     }
-    last
 }
 
 /// Keeps the registration alive until the next call is requested.
@@ -188,8 +207,8 @@ async fn idle(
     upstream: &mut Upstream,
     registration: &mut Registration,
     lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
-    recording: PathBuf,
-) -> Result<Option<(String, PathBuf)>> {
+    recording: &Path,
+) -> Result<Next> {
     let mut ticks = interval(Duration::from_millis(100));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let stop = crate::shutdown();
@@ -197,14 +216,14 @@ async fn idle(
     loop {
         tokio::select! {
             line = lines.next_line() => {
-                let Ok(Some(line)) = line else { return Ok(None) };
+                let Ok(Some(line)) = line else { return Ok(Next::Quit) };
                 let mut words = line.split_whitespace();
                 if let Some(number) = words.next() {
-                    let path = words.next().map_or(recording, PathBuf::from);
-                    return Ok(Some((number.to_owned(), path)));
+                    let path = words.next().map_or_else(|| recording.to_owned(), PathBuf::from);
+                    return Ok(Next::Call(number.to_owned(), path));
                 }
             }
-            _ = &mut stop => return Ok(None),
+            _ = &mut stop => return Ok(Next::Quit),
             now = ticks.tick() => {
                 if let Some(msg) = registration.tick(cfg, &upstream.endpoint, now)? { upstream.send(&msg).await?; }
             }
@@ -217,10 +236,15 @@ async fn idle(
                     if let Some(request) = registration.handle(cfg, &upstream.endpoint, &msg)? { upstream.send(&request).await?; }
                     continue;
                 }
+                if msg.method() == Some("INVITE")
+                    && msg.valid_request()
+                    && msg.header("To").and_then(|to| sip::parameter(to, "tag")).is_none()
+                {
+                    return Ok(Next::Answer(msg));
+                }
                 if let Some(method) = msg.method() && msg.valid_request() && method != "ACK" {
                     let (status, reason) = match method {
                         "OPTIONS" => (200, "OK"),
-                        "INVITE" => (486, "Busy Here"),
                         _ => (481, "Call/Transaction Does Not Exist"),
                     };
                     upstream.send(&Message::response(&msg, status, reason, Some(&sip::id()))).await?;
@@ -228,6 +252,181 @@ async fn idle(
             }
         }
     }
+}
+
+/// Answers a mid-dialog UPDATE or re-INVITE that carries an SDP offer: IMS switches codec
+/// with these (on the early dialog too), and rejecting them fails the call.
+fn update_reply(
+    method: &str,
+    msg: &Message,
+    relay: &Relay,
+    upstream: &Upstream,
+    sdp_version: &mut u32,
+) -> Message {
+    match Description::parse(&msg.body, Side::Upstream, false) {
+        Ok(media) if relay.set(Side::Upstream, media).is_ok() => {
+            *sdp_version += 1;
+            eprintln!("{method} from IMS: media now {}", media.audio.codec.name());
+            let mut reply = Message::response(msg, 200, "OK", None);
+            reply.add("Contact", &upstream.endpoint.contact);
+            reply.add("Allow", ALLOW);
+            reply.set_sdp(media.answer_update(relay.upstream, *sdp_version, &msg.body));
+            reply
+        }
+        _ => Message::response(msg, 488, "Not Acceptable Here", None),
+    }
+}
+
+/// Answers an incoming call with the caller's best codec this proxy supports, plays the
+/// melody and sweep, records the caller, and hangs up (unless the caller does first).
+async fn answer(
+    cfg: &SipConfig,
+    net: &Network,
+    upstream: &mut Upstream,
+    registration: &mut Registration,
+    invite: Message,
+    recording: &Path,
+) -> Result<()> {
+    let tag = sip::id();
+    let unsupported = invite
+        .values("Require")
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find(|value| !value.eq_ignore_ascii_case("100rel") && !value.eq_ignore_ascii_case("timer"))
+        .map(str::to_owned);
+    if let Some(extension) = unsupported {
+        let mut reply = Message::response(&invite, 420, "Bad Extension", Some(&tag));
+        reply.add("Unsupported", &extension);
+        upstream.send(&reply).await?;
+        bail!("incoming INVITE requires {extension}");
+    }
+    let body = String::from_utf8_lossy(&invite.body);
+    let offered: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("a=rtpmap:"))
+        .filter_map(|map| map.split_whitespace().nth(1))
+        .map(|name| name.split('/').next().unwrap_or(name))
+        .collect();
+    let media = match Description::parse(&invite.body, Side::Upstream, false) {
+        Ok(media) => media,
+        Err(error) => {
+            upstream
+                .send(&Message::response(
+                    &invite,
+                    488,
+                    "Not Acceptable Here",
+                    Some(&tag),
+                ))
+                .await?;
+            bail!("incoming call offered {offered:?}: {error:#}");
+        }
+    };
+    eprintln!(
+        "Incoming call: offered {}; answering with {}",
+        offered.join(" "),
+        media.audio.codec.name()
+    );
+    let relay = Relay::bind(
+        Ipv4Addr::LOCALHOST.into(),
+        upstream.endpoint.addr.ip(),
+        net.rtp_port,
+    )
+    .await?;
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let local = sdp::offer_l16(socket.local_addr()?);
+    relay.set(
+        Side::Local,
+        Description::parse(local.as_bytes(), Side::Local, false)?,
+    )?;
+    relay.set(Side::Upstream, media)?;
+    let (play, receive) = watch::channel(Play::Wait);
+    let mut audio = Box::pin(audio(socket, relay.local, receive));
+    // The audio task acts on changes, so the answered state is sent rather than initial.
+    let _ = play.send(Play::Answered);
+    let mut dialog = sip::Dialog::incoming(&invite, &tag);
+    let mut ok = Message::response(&invite, 200, "OK", Some(&tag));
+    ok.add("Contact", &upstream.endpoint.contact);
+    ok.add("Allow", ALLOW);
+    ok.set_sdp(media.answer(relay.upstream));
+    upstream.send(&ok).await?;
+    eprintln!("Call answered, playing test melody and recording audio");
+    let call_id = invite.header("Call-ID").unwrap_or_default().to_owned();
+    let mut sdp_version = 1;
+    let mut acked = false;
+    let mut resend = Instant::now() + Duration::from_millis(500);
+    let mut resends = 0;
+    let mut ticks = interval(Duration::from_millis(100));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let stop = crate::shutdown();
+    tokio::pin!(stop);
+    let mut saved = None;
+    let mut remote_ended = false;
+    let result = async {
+        loop {
+            tokio::select! {
+                pcm = &mut audio => { saved = Some(pcm); break; }
+                _ = &mut stop => break,
+                now = ticks.tick() => {
+                    if let Some(msg) = registration.tick(cfg, &upstream.endpoint, now)? { upstream.send(&msg).await?; }
+                    // Retransmit the 2xx until the ACK arrives (RFC 3261 13.3.1.4).
+                    if !acked && now >= resend && resends < 7 {
+                        upstream.send(&ok).await?;
+                        resends += 1;
+                        resend = now + Duration::from_millis(500 << resends.min(3));
+                    }
+                }
+                frame = upstream.recv() => {
+                    let msg = match frame? {
+                        Frame::Ping => { upstream.pong().await?; continue; }
+                        Frame::Message(msg) => msg,
+                    };
+                    if msg.status().is_some() {
+                        if msg.cseq().is_some_and(|(_, method)| method == "REGISTER")
+                            && let Some(request) = registration.handle(cfg, &upstream.endpoint, &msg)?
+                        {
+                            upstream.send(&request).await?;
+                        }
+                        continue;
+                    }
+                    let Some(method) = msg.method() else { continue };
+                    if !msg.valid_request() { continue; }
+                    let ours = msg.header("Call-ID") == Some(call_id.as_str());
+                    if method == "ACK" { acked |= ours; continue; }
+                    let reply = match method {
+                        "OPTIONS" => Message::response(&msg, 200, "OK", Some(&sip::id())),
+                        "BYE" | "CANCEL" if ours => Message::response(&msg, 200, "OK", None),
+                        "UPDATE" | "INVITE" if ours && !msg.body.is_empty() => {
+                            update_reply(method, &msg, &relay, upstream, &mut sdp_version)
+                        }
+                        "UPDATE" if ours => Message::response(&msg, 200, "OK", None),
+                        "INVITE" => Message::response(&msg, 486, "Busy Here", Some(&sip::id())),
+                        _ => Message::response(&msg, 481, "Call/Transaction Does Not Exist", Some(&sip::id())),
+                    };
+                    upstream.send(&reply).await?;
+                    if method == "BYE" && ours { remote_ended = true; break; }
+                }
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if !remote_ended {
+        let _ = upstream
+            .send(&dialog.next_request(&upstream.endpoint, "BYE"))
+            .await;
+    }
+    let pcm = if let Some(pcm) = saved {
+        pcm?
+    } else {
+        let _ = play.send(Play::Stop);
+        audio.await?
+    };
+    relay.stop().await;
+    if !pcm.is_empty() {
+        wav(recording, pcm).await?;
+        eprintln!("Recording saved to {}", recording.display());
+    }
+    result
 }
 
 async fn call(
@@ -314,19 +513,9 @@ async fn call(
                             "OPTIONS" => Message::response(&msg, 200, "OK", Some(&sip::id())),
                             "BYE" if ours => Message::response(&msg, 200, "OK", None),
                             "UPDATE" | "INVITE" if ours && !msg.body.is_empty() => {
-                                match Description::parse(&msg.body, Side::Upstream, false) {
-                                    Ok(media) if relay.set(Side::Upstream, media).is_ok() => {
-                                        sdp_version += 1;
-                                        has_media = true;
-                                        eprintln!("{method} from IMS: media now {}", media.audio.codec.name());
-                                        let mut reply = Message::response(&msg, 200, "OK", None);
-                                        reply.add("Contact", &upstream.endpoint.contact);
-                                        reply.add("Allow", ALLOW);
-                                        reply.set_sdp(media.answer_update(relay.upstream, sdp_version, &msg.body));
-                                        reply
-                                    }
-                                    _ => Message::response(&msg, 488, "Not Acceptable Here", None),
-                                }
+                                let reply = update_reply(method, &msg, &relay, upstream, &mut sdp_version);
+                                has_media |= reply.status().is_some_and(|(status, _)| status == 200);
+                                reply
                             }
                             "UPDATE" if ours => Message::response(&msg, 200, "OK", None),
                             _ => Message::response(&msg, 481, "Call/Transaction Does Not Exist", Some(&sip::id())),

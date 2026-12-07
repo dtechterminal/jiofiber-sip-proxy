@@ -319,7 +319,8 @@ the end; on AMR-NB it fades above about 3.4 kHz), and records the far end to a 1
 default `/tmp/jio_recording.wav`. It logs the codec IMS picks at each step. After the call it
 stays registered and places another call for each `NUMBER [WAV_PATH]` line on stdin, so repeated
 tests reuse one provisioning and one IMS registration (Jio throttles repeated logins); it exits
-when stdin closes.
+when stdin closes. While idle it also answers incoming calls the same way (melody, sweep, and
+a recording of the caller to `incoming-N.wav` beside `WAV_PATH`); `call -` only waits for them.
 
 ---
 
