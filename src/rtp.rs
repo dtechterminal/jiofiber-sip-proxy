@@ -1039,6 +1039,36 @@ mod tests {
     }
 
     #[test]
+    fn nb_to_l16_has_no_energy_above_4_khz() -> Result<()> {
+        let nb = Codec::Amr { modes: ALL_MODES };
+        let mut encoder = AmrEncoder::new(Variant::Nb)?;
+        let mut pipe = Pipe::new(nb, Codec::L16)?;
+        let speech = tone(8_000, &[300.0, 1_100.0, 2_900.0], 100 * FRAME, 12000.0);
+        let mut wide = Vec::new();
+        for (index, chunk) in speech.chunks_exact(FRAME).enumerate() {
+            let bytes = packet(118, 160 * index as u32, &encoder.encode(chunk, 7));
+            for (_, _, payload) in pipe
+                .push(&Packet::parse(&bytes).unwrap(), None)
+                .unwrap()
+                .packets
+            {
+                wide.extend(
+                    payload
+                        .chunks_exact(2)
+                        .map(|pair| i16::from_be_bytes([pair[0], pair[1]])),
+                );
+            }
+        }
+        let tail = &wide[wide.len() / 2..];
+        let band = level(tail, 16_000, 1_100.0);
+        for image in [5_100.0, 6_900.0, 7_700.0] {
+            let ratio = level(tail, 16_000, image) / band;
+            assert!(ratio < 0.01, "{image} Hz image at {ratio:.4}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn l16_to_nb_downsamples_and_rescales_timestamps() -> Result<()> {
         let nb = Codec::Amr { modes: ALL_MODES };
         let mut pipe = Pipe::new(Codec::L16, nb)?;

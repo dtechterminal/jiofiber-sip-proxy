@@ -1,11 +1,12 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     net::UdpSocket,
     sync::watch,
     time::{Instant, MissedTickBehavior, interval},
@@ -146,17 +147,98 @@ async fn wav(path: &Path, mut pcm: Vec<u8>) -> Result<()> {
         .context("writing call recording")
 }
 
-pub async fn call(
+/// Places test calls on one IMS registration: the first call from the command line, then one
+/// for each `NUMBER [WAV_PATH]` line on stdin. Provisioning and registering once keeps Jio from
+/// throttling repeated logins. Returns when stdin closes, with the last call's result.
+pub async fn session(
     cfg: &SipConfig,
     net: &Network,
     instance: &str,
     number: &str,
     recording: &Path,
 ) -> Result<()> {
-    let target = sip::target_uri(number, cfg.domain())?;
     let mut upstream = Upstream::connect(cfg, net, instance).await?;
     let mut registration = Registration::new(cfg);
     registration.initial(cfg, &mut upstream).await?;
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut next = Some((number.to_owned(), recording.to_owned()));
+    let mut last = Ok(());
+    while let Some((number, recording)) = next {
+        last = call(
+            cfg,
+            net,
+            &mut upstream,
+            &mut registration,
+            &number,
+            &recording,
+        )
+        .await;
+        if let Err(error) = &last {
+            eprintln!("Call failed: {error:#}");
+        }
+        eprintln!("Still registered. Next call: a line with NUMBER [WAV_PATH] on stdin");
+        next = idle(cfg, &mut upstream, &mut registration, &mut lines, recording).await?;
+    }
+    last
+}
+
+/// Keeps the registration alive until the next call is requested.
+async fn idle(
+    cfg: &SipConfig,
+    upstream: &mut Upstream,
+    registration: &mut Registration,
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+    recording: PathBuf,
+) -> Result<Option<(String, PathBuf)>> {
+    let mut ticks = interval(Duration::from_millis(100));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let stop = crate::shutdown();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { return Ok(None) };
+                let mut words = line.split_whitespace();
+                if let Some(number) = words.next() {
+                    let path = words.next().map_or(recording, PathBuf::from);
+                    return Ok(Some((number.to_owned(), path)));
+                }
+            }
+            _ = &mut stop => return Ok(None),
+            now = ticks.tick() => {
+                if let Some(msg) = registration.tick(cfg, &upstream.endpoint, now)? { upstream.send(&msg).await?; }
+            }
+            frame = upstream.recv() => {
+                let msg = match frame? {
+                    Frame::Ping => { upstream.pong().await?; continue; }
+                    Frame::Message(msg) => msg,
+                };
+                if msg.status().is_some() && msg.cseq().is_some_and(|(_, method)| method == "REGISTER") {
+                    if let Some(request) = registration.handle(cfg, &upstream.endpoint, &msg)? { upstream.send(&request).await?; }
+                    continue;
+                }
+                if let Some(method) = msg.method() && msg.valid_request() && method != "ACK" {
+                    let (status, reason) = match method {
+                        "OPTIONS" => (200, "OK"),
+                        "INVITE" => (486, "Busy Here"),
+                        _ => (481, "Call/Transaction Does Not Exist"),
+                    };
+                    upstream.send(&Message::response(&msg, status, reason, Some(&sip::id()))).await?;
+                }
+            }
+        }
+    }
+}
+
+async fn call(
+    cfg: &SipConfig,
+    net: &Network,
+    upstream: &mut Upstream,
+    registration: &mut Registration,
+    number: &str,
+    recording: &Path,
+) -> Result<()> {
+    let target = sip::target_uri(number, cfg.domain())?;
     let relay = Relay::bind(
         Ipv4Addr::LOCALHOST.into(),
         upstream.endpoint.addr.ip(),

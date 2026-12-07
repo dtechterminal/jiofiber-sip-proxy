@@ -1003,6 +1003,10 @@ pub async fn serve(cfg: &SipConfig, net: &Network, instance: &str) -> Result<()>
     eprintln!("Local SIP/UDP listening at {}", udp.local_addr()?);
     let shut_down = crate::shutdown();
     tokio::pin!(shut_down);
+    // Credentials are provisioned once per process; a lost IMS session only reconnects and
+    // re-registers. Failed attempts back off so Jio's registration throttle is not tripped.
+    const RETRY_MIN: Duration = Duration::from_secs(5);
+    const RETRY_MAX: Duration = Duration::from_secs(300);
     let mut delay = Duration::ZERO;
     loop {
         let result = tokio::select! {
@@ -1010,9 +1014,9 @@ pub async fn serve(cfg: &SipConfig, net: &Network, instance: &str) -> Result<()>
             result = establish(cfg, net, instance, delay) => result,
             result = offline(&udp) => return result,
         };
-        delay = Duration::from_secs(5);
         match result {
             Ok((mut upstream, mut registration)) => {
+                delay = RETRY_MIN;
                 eprintln!("Registered with upstream SIP proxy");
                 let mut bridge = Bridge::new(
                     cfg,
@@ -1032,7 +1036,13 @@ pub async fn serve(cfg: &SipConfig, net: &Network, instance: &str) -> Result<()>
                     }
                 }
             }
-            Err(error) => eprintln!("Upstream SIP registration failed: {error:#}"),
+            Err(error) => {
+                delay = (delay * 2).clamp(RETRY_MIN, RETRY_MAX);
+                eprintln!(
+                    "Upstream SIP registration failed: {error:#}; retrying in {}s",
+                    delay.as_secs()
+                );
+            }
         }
     }
 }

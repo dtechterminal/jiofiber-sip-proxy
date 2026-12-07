@@ -395,8 +395,11 @@ fn offer_with(addr: SocketAddr, side: Side, wideband: bool) -> String {
         pt: AMR_WB_PT,
         codec: Codec::AmrWb { modes: ALL_MODES },
     };
+    // Jio answers AMR-NB whenever the offer lists it, even after AMR-WB, and moves a call
+    // that reached AMR-WB back to NB with an UPDATE. Offered without NB, Jio-to-Jio calls
+    // stay on AMR-WB (HD); NB is still accepted when IMS offers it.
     let codecs = match side {
-        Side::Upstream if wideband => &[amr_wb, amr, pcmu][..],
+        Side::Upstream if wideband => &[amr_wb, pcmu][..],
         Side::Upstream => &[amr, pcmu][..],
         Side::Local => &[pcmu][..],
     };
@@ -526,14 +529,14 @@ mod tests {
     }
 
     #[test]
-    fn wideband_offer_lists_amr_wb_first() -> Result<()> {
+    fn wideband_offer_leaves_out_amr_nb() -> Result<()> {
         let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, true);
         assert!(
-            offer.contains("m=audio 52000 RTP/AVP 96 118 0 101\r\n"),
+            offer.contains("m=audio 52000 RTP/AVP 96 0 101\r\n"),
             "{offer}"
         );
         assert!(offer.contains("a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1\r\n"));
-        assert!(offer.contains("a=rtpmap:118 AMR/8000\r\na=fmtp:118 octet-align=1\r\n"));
+        assert!(!offer.contains("AMR/8000"), "{offer}");
         let local = offer_with("192.0.2.1:4000".parse()?, Side::Local, true);
         assert!(local.contains("m=audio 4000 RTP/AVP 0 101\r\n"));
         Ok(())
