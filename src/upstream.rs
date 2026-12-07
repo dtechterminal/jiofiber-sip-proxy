@@ -109,6 +109,7 @@ pub struct Upstream {
     writer: WriteHalf<Tls>,
     framing: StreamReader,
     debug_register: bool,
+    debug_sip: bool,
 }
 
 impl Upstream {
@@ -167,6 +168,7 @@ impl Upstream {
                         writer,
                         framing: StreamReader::default(),
                         debug_register: net.debug_register,
+                        debug_sip: net.debug_sip,
                     });
                 }
                 Err(error) => errors = Some(error),
@@ -176,13 +178,19 @@ impl Upstream {
     }
 
     pub async fn recv(&mut self) -> Result<Frame> {
-        self.framing.next(&mut self.reader).await
+        let frame = self.framing.next(&mut self.reader).await?;
+        if self.debug_sip
+            && let Frame::Message(msg) = &frame
+        {
+            eprint!("<<< IMS\n{}", String::from_utf8_lossy(&msg.encode()));
+        }
+        Ok(frame)
     }
 
     pub async fn send(&mut self, msg: &Message) -> Result<()> {
         let bytes = msg.encode();
-        if self.debug_register && msg.method() == Some("REGISTER") {
-            eprint!("{}", String::from_utf8_lossy(&bytes));
+        if self.debug_sip || (self.debug_register && msg.method() == Some("REGISTER")) {
+            eprint!(">>> IMS\n{}", String::from_utf8_lossy(&bytes));
         }
         self.write(&bytes).await
     }

@@ -1110,6 +1110,8 @@ mod tests {
             instance: None,
             insecure: false,
             debug_register: false,
+            debug_sip: false,
+            amr_wb: true,
         };
         Ok((cfg, net))
     }

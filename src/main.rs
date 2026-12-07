@@ -94,6 +94,7 @@ async fn run() -> Result<()> {
     }
     if let Some((number, path)) = call {
         let network = Network::from_env()?;
+        sdp::set_wideband(network.amr_wb);
         let cfg = provision().await?;
         let instance = network.instance.clone().unwrap_or_else(gen_instance);
         return diagnostic::call(&cfg, &network, &instance, number, Path::new(path)).await;
@@ -150,6 +151,7 @@ async fn run_bridge() -> Result<()> {
             }
         }
         let network = Network::from_env()?;
+        sdp::set_wideband(network.amr_wb);
         let instance = network.instance.clone().unwrap_or_else(gen_instance);
         tokio::select! {
             result = bridge::serve(&cfg, &network, &instance) => return result,

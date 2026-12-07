@@ -1,102 +1,476 @@
 use std::{
     net::{IpAddr, SocketAddr},
     ptr::NonNull,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
 use tokio::{net::UdpSocket, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
-use crate::sdp::{Codec, Description, Side};
+use crate::sdp::{ALL_MODES, Codec, Description, Side};
 
-#[allow(non_upper_case_globals, dead_code)]
+#[allow(non_upper_case_globals, non_camel_case_types, dead_code)]
 mod ffi {
     include!(concat!(env!("OUT_DIR"), "/amr.rs"));
 }
 
+/// Samples in 20 ms at 8 kHz.
 pub const FRAME: usize = 160;
-const AMR_BYTES: [usize; 9] = [12, 13, 15, 17, 19, 20, 26, 31, 5];
+/// Speech bytes per frame type (FT 0..=7 speech, 8 SID), RFC 4867 table for AMR.
+const NB_BYTES: [usize; 9] = [12, 13, 15, 17, 19, 20, 26, 31, 5];
+/// Speech bytes per frame type (FT 0..=8 speech, 9 SID), RFC 4867 table for AMR-WB.
+const WB_BYTES: [usize; 10] = [17, 23, 32, 36, 40, 46, 50, 58, 60, 5];
 
-struct Amr {
-    encoder: NonNull<std::ffi::c_void>,
-    decoder: NonNull<std::ffi::c_void>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Variant {
+    Nb,
+    Wb,
 }
 
-// These states own independent OpenCORE allocations accessed only through &mut self.
-unsafe impl Send for Amr {}
-
-impl Amr {
-    fn new() -> Result<Self> {
-        // The library returns owned state pointers or null on allocation failure.
-        let encoder = NonNull::new(unsafe { ffi::Encoder_Interface_init(0) })
-            .context("creating AMR encoder")?;
-        let Some(decoder) = NonNull::new(unsafe { ffi::Decoder_Interface_init() }) else {
-            unsafe { ffi::Encoder_Interface_exit(encoder.as_ptr()) };
-            anyhow::bail!("creating AMR decoder");
-        };
-        Ok(Self { encoder, decoder })
+impl Variant {
+    fn of(codec: Codec) -> Option<Self> {
+        match codec {
+            Codec::Amr { .. } => Some(Self::Nb),
+            Codec::AmrWb { .. } => Some(Self::Wb),
+            _ => None,
+        }
     }
 
-    fn encode(&mut self, pcm: &[i16; FRAME], mode: u8) -> Vec<u8> {
-        let mut bytes = [0; 33];
+    fn samples(self) -> usize {
+        match self {
+            Self::Nb => FRAME,
+            Self::Wb => 2 * FRAME,
+        }
+    }
+
+    fn max_mode(self) -> u8 {
+        match self {
+            Self::Nb => 7,
+            Self::Wb => 8,
+        }
+    }
+
+    fn frame_bytes(self, frame_type: u8) -> Option<usize> {
+        match (self, frame_type) {
+            (Self::Nb, 0..=8) => Some(NB_BYTES[usize::from(frame_type)]),
+            (Self::Wb, 0..=9) => Some(WB_BYTES[usize::from(frame_type)]),
+            (_, 14 | 15) => Some(0),
+            _ => None,
+        }
+    }
+
+    /// The highest mode the remote allows, lowered to its codec mode request (CMR)
+    /// when it sent one that is allowed.
+    fn mode(self, modes: u16, request: Option<u8>) -> u8 {
+        let allowed = |mode: u8| mode <= self.max_mode() && modes & (1 << mode) != 0;
+        let highest = (0..=self.max_mode()).rev().find(|&mode| allowed(mode));
+        let highest = highest.unwrap_or(self.max_mode());
+        match request {
+            Some(mode) if allowed(mode) && mode < highest => mode,
+            _ => highest,
+        }
+    }
+}
+
+/// An AMR-NB or AMR-WB encoder. Its output is one RFC 4867 octet-aligned payload:
+/// CMR byte, then the codec's storage-format frame header (which is the ToC entry), then speech.
+struct AmrEncoder {
+    variant: Variant,
+    state: NonNull<std::ffi::c_void>,
+}
+
+// The state is an independent library allocation accessed only through &mut self.
+unsafe impl Send for AmrEncoder {}
+
+impl AmrEncoder {
+    fn new(variant: Variant) -> Result<Self> {
+        // The libraries return owned state pointers, or null on allocation failure.
+        let state = unsafe {
+            match variant {
+                Variant::Nb => ffi::Encoder_Interface_init(0),
+                Variant::Wb => ffi::E_IF_init(),
+            }
+        };
+        let state = NonNull::new(state).context("creating AMR encoder")?;
+        Ok(Self { variant, state })
+    }
+
+    fn encode(&mut self, pcm: &[i16], mode: u8) -> Vec<u8> {
+        assert_eq!(pcm.len(), self.variant.samples());
+        let mut bytes = [0; 64];
         bytes[0] = 0xf0; // CMR=15 means no mode request.
-        // OpenCORE writes an octet-aligned ToC and at most 31 bytes of speech.
+        // Each encoder writes a frame header and at most 60 bytes of speech.
         let n = unsafe {
-            ffi::Encoder_Interface_Encode(
-                self.encoder.as_ptr(),
-                mode.into(),
-                pcm.as_ptr(),
-                bytes[1..].as_mut_ptr(),
-                0,
-            )
+            match self.variant {
+                Variant::Nb => ffi::Encoder_Interface_Encode(
+                    self.state.as_ptr(),
+                    mode.into(),
+                    pcm.as_ptr(),
+                    bytes[1..].as_mut_ptr(),
+                    0,
+                ),
+                Variant::Wb => ffi::E_IF_encode(
+                    self.state.as_ptr(),
+                    mode.into(),
+                    pcm.as_ptr(),
+                    bytes[1..].as_mut_ptr(),
+                    0,
+                ),
+            }
         };
-        bytes[..1 + n as usize].to_vec()
+        let n = usize::try_from(n).unwrap_or(0).min(bytes.len() - 1);
+        bytes[1] &= 0x7c; // single frame: F=0, padding bits zero
+        bytes[..1 + n].to_vec()
+    }
+}
+
+impl Drop for AmrEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            match self.variant {
+                Variant::Nb => ffi::Encoder_Interface_exit(self.state.as_ptr()),
+                Variant::Wb => ffi::E_IF_exit(self.state.as_ptr()),
+            }
+        }
+    }
+}
+
+struct AmrDecoder {
+    variant: Variant,
+    state: NonNull<std::ffi::c_void>,
+}
+
+// The state is an independent library allocation accessed only through &mut self.
+unsafe impl Send for AmrDecoder {}
+
+/// A decoded AMR payload: PCM at the codec's rate, and the sender's mode request.
+struct Decoded {
+    pcm: Vec<i16>,
+    request: Option<u8>,
+}
+
+impl AmrDecoder {
+    fn new(variant: Variant) -> Result<Self> {
+        let state = unsafe {
+            match variant {
+                Variant::Nb => ffi::Decoder_Interface_init(),
+                Variant::Wb => ffi::D_IF_init(),
+            }
+        };
+        let state = NonNull::new(state).context("creating AMR decoder")?;
+        Ok(Self { variant, state })
     }
 
-    fn decode(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
-        let (_, entries) = payload.split_first()?;
+    /// Decodes an RFC 4867 octet-aligned payload (no CRC, no interleaving).
+    fn decode(&mut self, payload: &[u8]) -> Option<Decoded> {
+        let (&cmr, entries) = payload.split_first()?;
         let last = entries.iter().take(32).position(|toc| toc & 0x80 == 0)?;
         let (tocs, frames) = entries.split_at(last + 1);
         let lengths = tocs
             .iter()
-            .map(|toc| match (toc >> 3) & 0x0f {
-                ft @ 0..=8 => Some(AMR_BYTES[ft as usize]),
-                15 => Some(0),
-                _ => None,
-            })
+            .map(|toc| self.variant.frame_bytes((toc >> 3) & 0x0f))
             .collect::<Option<Vec<_>>>()?;
         if lengths.iter().sum::<usize>() != frames.len() {
             return None;
         }
-        let mut pcmu = Vec::with_capacity(tocs.len() * FRAME);
+        let samples = self.variant.samples();
+        let mut pcm = Vec::with_capacity(tocs.len() * samples);
         let mut offset = 0;
         for (&toc, len) in tocs.iter().zip(lengths) {
-            let mut frame = [0; 32];
+            let mut frame = [0; 64];
             frame[0] = toc & 0x7c;
             frame[1..=len].copy_from_slice(&frames[offset..offset + len]);
             offset += len;
-            let mut pcm = [0; FRAME];
-            // Frame length was validated and output holds a full 20ms of samples.
+            let mut out = [0i16; 2 * FRAME];
+            // Bad quality or no speech: let the decoder conceal the frame.
+            let bad = i32::from(toc & 4 == 0 || len == 0);
+            // The frame length was validated and `out` holds a full 20 ms at either rate.
             unsafe {
-                ffi::Decoder_Interface_Decode(
-                    self.decoder.as_ptr(),
-                    frame.as_ptr(),
-                    pcm.as_mut_ptr(),
-                    i32::from(toc & 4 == 0 || len == 0),
-                )
+                match self.variant {
+                    Variant::Nb => ffi::Decoder_Interface_Decode(
+                        self.state.as_ptr(),
+                        frame.as_ptr(),
+                        out.as_mut_ptr(),
+                        bad,
+                    ),
+                    Variant::Wb => {
+                        ffi::D_IF_decode(self.state.as_ptr(), frame.as_ptr(), out.as_mut_ptr(), bad)
+                    }
+                }
             };
-            pcmu.extend(pcm.map(pcm_to_ulaw));
+            pcm.extend_from_slice(&out[..samples]);
         }
-        Some(pcmu)
+        let request = cmr >> 4;
+        Some(Decoded {
+            pcm,
+            request: (request <= self.variant.max_mode()).then_some(request),
+        })
     }
 }
 
-impl Drop for Amr {
+impl Drop for AmrDecoder {
     fn drop(&mut self) {
         unsafe {
-            ffi::Encoder_Interface_exit(self.encoder.as_ptr());
-            ffi::Decoder_Interface_exit(self.decoder.as_ptr());
+            match self.variant {
+                Variant::Nb => ffi::Decoder_Interface_exit(self.state.as_ptr()),
+                Variant::Wb => ffi::D_IF_exit(self.state.as_ptr()),
+            }
         }
+    }
+}
+
+/// Windowed-sinc low-pass at 16 kHz with its cutoff just below 4 kHz: the anti-aliasing
+/// filter for 16 → 8 kHz and the image filter for 8 → 16 kHz.
+fn lowpass() -> Vec<f32> {
+    const TAPS: usize = 63;
+    let cutoff = 3_700.0 / 16_000.0;
+    let middle = (TAPS - 1) as f64 / 2.0;
+    let mut taps: Vec<f64> = (0..TAPS)
+        .map(|n| {
+            let x = n as f64 - middle;
+            let sinc = if x == 0.0 {
+                2.0 * cutoff
+            } else {
+                (std::f64::consts::TAU * cutoff * x).sin() / (std::f64::consts::PI * x)
+            };
+            let phase = std::f64::consts::TAU * n as f64 / (TAPS - 1) as f64;
+            sinc * (0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos())
+        })
+        .collect();
+    let gain: f64 = taps.iter().sum();
+    taps.iter_mut().for_each(|tap| *tap /= gain);
+    taps.into_iter().map(|tap| tap as f32).collect()
+}
+
+/// Converts between 8 kHz and 16 kHz by a factor of two, keeping filter state across calls.
+struct Resampler {
+    up: bool,
+    taps: Vec<f32>,
+    history: Vec<f32>,
+    phase: bool,
+}
+
+impl Resampler {
+    fn new(from: u32, to: u32) -> Option<Self> {
+        let up = match (from, to) {
+            (8_000, 16_000) => true,
+            (16_000, 8_000) => false,
+            _ => return None,
+        };
+        let taps = lowpass();
+        Some(Self {
+            up,
+            history: vec![0.0; taps.len()],
+            taps,
+            phase: false,
+        })
+    }
+
+    fn step(&mut self, sample: f32) -> f32 {
+        self.history.rotate_left(1);
+        *self.history.last_mut().unwrap() = sample;
+        self.history
+            .iter()
+            .zip(self.taps.iter().rev())
+            .map(|(x, h)| x * h)
+            .sum()
+    }
+
+    fn process(&mut self, input: &[i16]) -> Vec<i16> {
+        let clamp = |value: f32| value.round().clamp(-32768.0, 32767.0) as i16;
+        let mut out = Vec::with_capacity(if self.up {
+            2 * input.len()
+        } else {
+            input.len() / 2 + 1
+        });
+        for &sample in input {
+            if self.up {
+                // Zero-stuff, filter, and restore the energy lost to the inserted zeros.
+                let first = self.step(f32::from(sample));
+                let second = self.step(0.0);
+                out.extend([clamp(2.0 * first), clamp(2.0 * second)]);
+            } else {
+                let filtered = self.step(f32::from(sample));
+                if !self.phase {
+                    out.push(clamp(filtered));
+                }
+                self.phase = !self.phase;
+            }
+        }
+        out
+    }
+}
+
+/// One media direction that needs decoding: audio is decoded to PCM, resampled to the
+/// destination rate and re-encoded in 20 ms frames on a continuous destination timeline.
+struct Pipe {
+    from: Codec,
+    to: Codec,
+    decoder: Option<AmrDecoder>,
+    encoder: Option<AmrEncoder>,
+    resampler: Option<Resampler>,
+    pcm: Vec<i16>,
+    start: u32,
+    marker: bool,
+    origin: Option<(u32, u32)>,
+    primed: bool,
+}
+
+/// What one received packet produced: the sender's AMR mode request, and packets to send
+/// as (marker, timestamp, payload).
+struct Output {
+    request: Option<u8>,
+    packets: Vec<(bool, u32, Vec<u8>)>,
+}
+
+impl Pipe {
+    fn new(from: Codec, to: Codec) -> Result<Self> {
+        Ok(Self {
+            from,
+            to,
+            decoder: Variant::of(from).map(AmrDecoder::new).transpose()?,
+            encoder: Variant::of(to).map(AmrEncoder::new).transpose()?,
+            resampler: Resampler::new(from.clock(), to.clock()),
+            pcm: Vec::new(),
+            start: 0,
+            marker: true,
+            origin: None,
+            primed: false,
+        })
+    }
+
+    fn frame(&self) -> usize {
+        // 20 ms at the destination rate.
+        self.to.clock() as usize / 50
+    }
+
+    /// Feeds one received packet, encoding with the far end's mode `request` when it is
+    /// allowed. Returns `None` when the payload cannot be decoded.
+    fn push(&mut self, packet: &Packet<'_>, request: Option<u8>) -> Option<Output> {
+        let mut cmr = None;
+        let pcm = match self.from {
+            Codec::Pcmu => packet.payload.iter().copied().map(ulaw_to_pcm).collect(),
+            Codec::Pcma => packet.payload.iter().copied().map(alaw_to_pcm).collect(),
+            Codec::L16 => packet
+                .payload
+                .chunks_exact(2)
+                .map(|pair| i16::from_be_bytes([pair[0], pair[1]]))
+                .collect(),
+            Codec::Amr { .. } | Codec::AmrWb { .. } => {
+                let decoded = self.decoder.as_mut()?.decode(packet.payload)?;
+                cmr = decoded.request;
+                decoded.pcm
+            }
+        };
+        let pcm = match &mut self.resampler {
+            Some(resampler) => resampler.process(&pcm),
+            None => pcm,
+        };
+        // Place the audio on the destination timeline. Any jump in the source timestamps,
+        // or a marker, starts a new talkspurt there; buffered samples before it are dropped.
+        let (source, destination) = *self.origin.get_or_insert((packet.ts, packet.ts));
+        let elapsed = packet.ts.wrapping_sub(source);
+        let elapsed = match (self.from.clock(), self.to.clock()) {
+            (from, to) if from == to => elapsed,
+            (from, to) if to > from => elapsed.wrapping_mul(to / from),
+            (from, to) => elapsed / (from / to),
+        };
+        let position = destination.wrapping_add(elapsed);
+        if !self.primed || position != self.start.wrapping_add(self.pcm.len() as u32) {
+            self.pcm.clear();
+            self.start = position;
+            self.marker = true;
+            self.primed = true;
+        }
+        self.marker |= packet.marker;
+        self.pcm.extend(pcm);
+        let mut out = Vec::new();
+        let frame = self.frame();
+        let mut consumed = 0;
+        while self.pcm.len() - consumed >= frame {
+            let chunk = &self.pcm[consumed..consumed + frame];
+            let payload = match self.to {
+                Codec::Pcmu => chunk.iter().copied().map(pcm_to_ulaw).collect(),
+                Codec::Pcma => chunk.iter().copied().map(pcm_to_alaw).collect(),
+                Codec::L16 => chunk
+                    .iter()
+                    .flat_map(|sample| sample.to_be_bytes())
+                    .collect(),
+                Codec::Amr { modes } | Codec::AmrWb { modes } => {
+                    let encoder = self
+                        .encoder
+                        .as_mut()
+                        .expect("AMR destination has an encoder");
+                    let mode = encoder.variant.mode(modes, request);
+                    let mut chunk = chunk.to_vec();
+                    chunk.resize(encoder.variant.samples(), 0);
+                    encoder.encode(&chunk, mode)
+                }
+            };
+            out.push((self.marker, self.start, payload));
+            self.marker = false;
+            self.start = self.start.wrapping_add(frame as u32);
+            consumed += frame;
+        }
+        self.pcm.drain(..consumed);
+        Some(Output {
+            request: cmr,
+            packets: out,
+        })
+    }
+}
+
+/// Per-call media counters, printed when the call's relay stops.
+#[derive(Default)]
+struct Stats {
+    upstream_in: AtomicU64,
+    upstream_undecodable: AtomicU64,
+    upstream_out: AtomicU64,
+    local_in: AtomicU64,
+    local_out: AtomicU64,
+    codecs: Mutex<Vec<String>>,
+}
+
+impl Stats {
+    fn note(&self, label: String) {
+        let mut codecs = self.codecs.lock().unwrap();
+        if codecs.last() != Some(&label) {
+            codecs.push(label);
+        }
+    }
+
+    fn summary(&self) -> Option<String> {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        if load(&self.upstream_in) + load(&self.local_in) == 0 {
+            return None;
+        }
+        Some(format!(
+            "Call media: IMS in {} ({} undecodable), IMS out {}, local in {}, local out {}; codecs {}",
+            load(&self.upstream_in),
+            load(&self.upstream_undecodable),
+            load(&self.upstream_out),
+            load(&self.local_in),
+            load(&self.local_out),
+            self.codecs.lock().unwrap().join(" then "),
+        ))
+    }
+}
+
+fn describe(codec: Codec) -> String {
+    match codec {
+        Codec::Amr { modes } | Codec::AmrWb { modes } if modes != ALL_MODES => {
+            let modes = (0..9)
+                .filter(|mode| modes & (1 << mode) != 0)
+                .map(|mode: u8| mode.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{} (mode-set {modes})", codec.name())
+        }
+        _ => codec.name().to_owned(),
     }
 }
 
@@ -208,6 +582,7 @@ pub struct Relay {
     pub local: SocketAddr,
     pub upstream: SocketAddr,
     peers: watch::Sender<Peers>,
+    stats: Arc<Stats>,
     task: JoinHandle<()>,
 }
 
@@ -220,12 +595,13 @@ impl Relay {
             .await
             .context("binding local RTP")?;
         let (peers, rx) = watch::channel(Peers::default());
-        let amr = Amr::new()?;
+        let stats = Arc::new(Stats::default());
         Ok(Self {
             local: local_socket.local_addr()?,
             upstream: upstream_socket.local_addr()?,
             peers,
-            task: tokio::spawn(relay(local_socket, upstream_socket, rx, amr)),
+            task: tokio::spawn(relay(local_socket, upstream_socket, rx, stats.clone())),
+            stats,
         })
     }
 
@@ -255,6 +631,9 @@ impl Relay {
     pub async fn stop(mut self) {
         self.task.abort();
         let _ = (&mut self.task).await;
+        if let Some(summary) = self.stats.summary() {
+            eprintln!("{summary}");
+        }
     }
 
     pub fn clear(&self, side: Side) {
@@ -274,28 +653,6 @@ impl Drop for Relay {
     }
 }
 
-#[derive(Default)]
-struct PcmBuffer {
-    samples: Vec<i16>,
-    timestamp: u32,
-    marker: bool,
-}
-
-impl PcmBuffer {
-    fn push(&mut self, packet: &Packet<'_>) {
-        if self.samples.is_empty()
-            || self.timestamp.wrapping_add(self.samples.len() as u32) != packet.ts
-            || packet.marker
-        {
-            self.samples.clear();
-            self.timestamp = packet.ts;
-            self.marker = packet.marker;
-        }
-        self.samples
-            .extend(packet.payload.iter().copied().map(ulaw_to_pcm));
-    }
-}
-
 fn received(
     data: &[u8],
     peer: SocketAddr,
@@ -307,24 +664,62 @@ fn received(
         .flatten()
 }
 
+/// G.711 to G.711 needs no decoding: the payload is forwarded or mapped byte by byte with
+/// its own timestamps. Everything else goes through a `Pipe`.
+fn byte_mapped(from: Codec, to: Codec) -> bool {
+    matches!(
+        (from, to),
+        (Codec::Pcmu | Codec::Pcma, Codec::Pcmu | Codec::Pcma)
+    )
+}
+
+fn map_bytes(from: Codec, to: Codec, payload: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match (from, to) {
+        (Codec::Pcmu, Codec::Pcma) => payload
+            .iter()
+            .map(|&sample| pcm_to_alaw(ulaw_to_pcm(sample)))
+            .collect(),
+        (Codec::Pcma, Codec::Pcmu) => payload
+            .iter()
+            .map(|&sample| pcm_to_ulaw(alaw_to_pcm(sample)))
+            .collect(),
+        _ => std::borrow::Cow::Borrowed(payload),
+    }
+}
+
+/// The pipe for `from` → `to`, rebuilt when either codec changes mid-call.
+fn pipe(slot: &mut Option<Pipe>, from: Codec, to: Codec) -> Option<&mut Pipe> {
+    if slot
+        .as_ref()
+        .is_none_or(|pipe| pipe.from != from || pipe.to != to)
+    {
+        *slot = Pipe::new(from, to).ok();
+    }
+    slot.as_mut()
+}
+
 async fn relay(
     local: UdpSocket,
     upstream: UdpSocket,
     mut updates: watch::Receiver<Peers>,
-    mut amr: Amr,
+    stats: Arc<Stats>,
 ) {
     let mut local_bytes = [0; 4096];
     let mut upstream_bytes = [0; 4096];
     let mut to_local = Sequencer::new();
     let mut to_upstream = Sequencer::new();
-    let mut pcm = PcmBuffer::default();
+    let mut up_pipe: Option<Pipe> = None;
+    let mut down_pipe: Option<Pipe> = None;
+    // The far end's last AMR codec mode request (CMR), applied to what we send it.
+    let mut request = None;
     let mut peers = Peers::default();
     loop {
         let (from, size, peer) = tokio::select! {
             result = updates.changed() => {
                 if result.is_err() { break; }
                 peers = *updates.borrow_and_update();
-                pcm.samples.clear();
+                up_pipe = None;
+                down_pipe = None;
                 continue;
             }
             result = local.recv_from(&mut local_bytes) => match result {
@@ -353,86 +748,87 @@ async fn relay(
                         upstream_peer.remote,
                     )
                     .await;
-            } else if local_peer.received_codec(packet.pt) == Some(Codec::Pcmu)
-                && !packet.payload.is_empty()
-            {
-                let pt = upstream_peer.audio.pt;
-                match upstream_peer.audio.codec {
-                    Codec::Pcmu => {
-                        let _ = upstream
-                            .send_to(
-                                &to_upstream.packet(pt, packet.marker, packet.ts, packet.payload),
-                                upstream_peer.remote,
-                            )
-                            .await;
-                    }
-                    Codec::Pcma => {
-                        let alaw: Vec<_> = packet
-                            .payload
-                            .iter()
-                            .map(|&sample| pcm_to_alaw(ulaw_to_pcm(sample)))
-                            .collect();
-                        let _ = upstream
-                            .send_to(
-                                &to_upstream.packet(pt, packet.marker, packet.ts, &alaw),
-                                upstream_peer.remote,
-                            )
-                            .await;
-                    }
-                    Codec::Amr { modes } => {
-                        pcm.push(&packet);
-                        let mode = (7 - modes.leading_zeros()) as u8;
-                        for frame in pcm.samples.chunks_exact(FRAME) {
-                            let samples = amr.encode(frame.try_into().unwrap(), mode);
-                            let datagram =
-                                to_upstream.packet(pt, pcm.marker, pcm.timestamp, &samples);
-                            let _ = upstream.send_to(&datagram, upstream_peer.remote).await;
-                            pcm.timestamp = pcm.timestamp.wrapping_add(FRAME as u32);
-                            pcm.marker = false;
-                        }
-                        let consumed = pcm.samples.len() / FRAME * FRAME;
-                        pcm.samples.drain(..consumed);
-                    }
+                continue;
+            }
+            let Some(source) = local_peer.received_codec(packet.pt) else {
+                continue;
+            };
+            if packet.payload.is_empty() {
+                continue;
+            }
+            stats.local_in.fetch_add(1, Ordering::Relaxed);
+            let target = upstream_peer.audio;
+            stats.note(format!("IMS {}", describe(target.codec)));
+            let packets = if byte_mapped(source, target.codec) {
+                vec![(
+                    packet.marker,
+                    packet.ts,
+                    map_bytes(source, target.codec, packet.payload).into_owned(),
+                )]
+            } else {
+                match pipe(&mut up_pipe, source, target.codec)
+                    .and_then(|pipe| pipe.push(&packet, request))
+                {
+                    Some(output) => output.packets,
+                    None => continue,
                 }
+            };
+            for (marker, ts, payload) in packets {
+                let datagram = to_upstream.packet(target.pt, marker, ts, &payload);
+                let _ = upstream.send_to(&datagram, upstream_peer.remote).await;
+                stats.upstream_out.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             let Some(packet) = received(&upstream_bytes[..size], peer, upstream_peer, local_peer)
             else {
                 continue;
             };
-            let (pt, data) = if Some(packet.pt) == upstream_peer.events
+            if Some(packet.pt) == upstream_peer.events
                 && let Some(pt) = local_peer.events
             {
-                (pt, std::borrow::Cow::Borrowed(packet.payload))
-            } else if let Some(codec) = upstream_peer.received_codec(packet.pt)
-                && !packet.payload.is_empty()
-            {
-                let pcmu = match codec {
-                    Codec::Pcmu => std::borrow::Cow::Borrowed(packet.payload),
-                    Codec::Pcma => std::borrow::Cow::Owned(
-                        packet
-                            .payload
-                            .iter()
-                            .map(|&sample| pcm_to_ulaw(alaw_to_pcm(sample)))
-                            .collect(),
-                    ),
-                    Codec::Amr { .. } => {
-                        let Some(samples) = amr.decode(packet.payload) else {
-                            continue;
-                        };
-                        std::borrow::Cow::Owned(samples)
-                    }
-                };
-                (local_peer.audio.pt, pcmu)
-            } else {
+                let _ = local
+                    .send_to(
+                        &to_local.packet(pt, packet.marker, packet.ts, packet.payload),
+                        local_peer.remote,
+                    )
+                    .await;
+                continue;
+            }
+            let Some(source) = upstream_peer.received_codec(packet.pt) else {
                 continue;
             };
-            let _ = local
-                .send_to(
-                    &to_local.packet(pt, packet.marker, packet.ts, &data),
-                    local_peer.remote,
-                )
-                .await;
+            if packet.payload.is_empty() {
+                continue;
+            }
+            stats.upstream_in.fetch_add(1, Ordering::Relaxed);
+            let target = local_peer.audio;
+            let packets = if byte_mapped(source, target.codec) {
+                vec![(
+                    packet.marker,
+                    packet.ts,
+                    map_bytes(source, target.codec, packet.payload).into_owned(),
+                )]
+            } else {
+                match pipe(&mut down_pipe, source, target.codec)
+                    .and_then(|pipe| pipe.push(&packet, None))
+                {
+                    Some(output) => {
+                        if output.request.is_some() {
+                            request = output.request;
+                        }
+                        output.packets
+                    }
+                    None => {
+                        stats.upstream_undecodable.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            };
+            for (marker, ts, payload) in packets {
+                let datagram = to_local.packet(target.pt, marker, ts, &payload);
+                let _ = local.send_to(&datagram, local_peer.remote).await;
+                stats.local_out.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -441,21 +837,227 @@ async fn relay(
 mod tests {
     use super::*;
 
+    fn tone(rate: u32, hz: &[f64], samples: usize, amplitude: f64) -> Vec<i16> {
+        (0..samples)
+            .map(|n| {
+                let t = n as f64 / f64::from(rate);
+                let value: f64 = hz
+                    .iter()
+                    .map(|f| (std::f64::consts::TAU * f * t).sin())
+                    .sum();
+                (amplitude * value / hz.len() as f64) as i16
+            })
+            .collect()
+    }
+
+    /// Amplitude of the `hz` component (Goertzel), for a signal sampled at `rate`.
+    fn level(signal: &[i16], rate: u32, hz: f64) -> f64 {
+        let w = std::f64::consts::TAU * hz / f64::from(rate);
+        let (mut s1, mut s2) = (0.0, 0.0);
+        for &x in signal {
+            let s = f64::from(x) + 2.0 * w.cos() * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        let power = s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2;
+        2.0 * power.sqrt() / signal.len() as f64
+    }
+
+    fn packet(pt: u8, ts: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x80, pt, 0, 1];
+        bytes.extend_from_slice(&ts.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
     #[test]
-    fn codec_handles_octet_aligned_frames_and_rejects_truncation() -> Result<()> {
+    fn nb_codec_handles_octet_aligned_frames_and_rejects_truncation() -> Result<()> {
         assert_eq!(pcm_to_ulaw(0), 0xff);
         assert_eq!(ulaw_to_pcm(0xff), 0);
         assert_eq!(ulaw_to_pcm(0x00), -32124);
-        let mut amr = Amr::new()?;
-        let source = std::array::from_fn(|sample| if sample % 40 < 20 { 4000 } else { -4000 });
-        let encoded = amr.encode(&source, 7);
+        let mut encoder = AmrEncoder::new(Variant::Nb)?;
+        let mut decoder = AmrDecoder::new(Variant::Nb)?;
+        let source: Vec<i16> = (0..FRAME)
+            .map(|sample| if sample % 40 < 20 { 4000 } else { -4000 })
+            .collect();
+        let encoded = encoder.encode(&source, 7);
         assert_eq!(encoded.len(), 33);
         assert_eq!(&encoded[..2], &[0xf0, 0x3c]);
-        assert_eq!(amr.decode(&encoded).unwrap().len(), FRAME);
-        assert!(amr.decode(&encoded[..32]).is_none());
+        assert_eq!(decoder.decode(&encoded).unwrap().pcm.len(), FRAME);
+        assert!(decoder.decode(&encoded[..32]).is_none());
         let mut combined = vec![0xf0, 0xbc, 0x7c];
         combined.extend_from_slice(&encoded[2..]);
-        assert_eq!(amr.decode(&combined).unwrap().len(), 2 * FRAME);
+        assert_eq!(decoder.decode(&combined).unwrap().pcm.len(), 2 * FRAME);
+        Ok(())
+    }
+
+    #[test]
+    fn wb_payloads_follow_rfc_4867_octet_aligned_sizes() -> Result<()> {
+        let mut encoder = AmrEncoder::new(Variant::Wb)?;
+        let speech = tone(16_000, &[700.0, 5_000.0], 2 * FRAME, 8000.0);
+        for (mode, bytes) in WB_BYTES[..9].iter().enumerate() {
+            let encoded = encoder.encode(&speech, mode as u8);
+            // CMR, ToC (F=0, FT=mode, Q=1), speech bytes.
+            assert_eq!(encoded.len(), 2 + bytes, "mode {mode}");
+            assert_eq!(encoded[0], 0xf0);
+            assert_eq!(encoded[1], (mode as u8) << 3 | 0x04, "mode {mode}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wb_round_trip_keeps_wideband_content() -> Result<()> {
+        let mut encoder = AmrEncoder::new(Variant::Wb)?;
+        let mut decoder = AmrDecoder::new(Variant::Wb)?;
+        let input = tone(16_000, &[700.0, 5_000.0], 50 * 2 * FRAME, 12000.0);
+        let mut output = Vec::new();
+        for frame in input.chunks_exact(2 * FRAME) {
+            let decoded = decoder.decode(&encoder.encode(frame, 8)).unwrap();
+            assert_eq!(decoded.pcm.len(), 2 * FRAME);
+            assert_eq!(decoded.request, None);
+            output.extend(decoded.pcm);
+        }
+        let tail = &output[output.len() / 2..];
+        let reference = &input[input.len() / 2..];
+        let ratio = level(tail, 16_000, 5_000.0) / level(reference, 16_000, 5_000.0);
+        assert!(ratio > 0.3, "5 kHz kept at {ratio:.2}");
+        let ratio = level(tail, 16_000, 700.0) / level(reference, 16_000, 700.0);
+        assert!(ratio > 0.5, "700 Hz kept at {ratio:.2}");
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_reports_the_codec_mode_request() -> Result<()> {
+        let mut encoder = AmrEncoder::new(Variant::Wb)?;
+        let mut decoder = AmrDecoder::new(Variant::Wb)?;
+        let mut encoded = encoder.encode(&vec![0; 2 * FRAME], 2);
+        encoded[0] = 0x10; // CMR = mode 1
+        assert_eq!(decoder.decode(&encoded).unwrap().request, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn modes_follow_mode_set_and_requests() {
+        assert_eq!(Variant::Wb.mode(ALL_MODES, None), 8);
+        assert_eq!(Variant::Nb.mode(ALL_MODES, None), 7);
+        assert_eq!(Variant::Wb.mode(0b1111, None), 3);
+        assert_eq!(Variant::Wb.mode(0b1111, Some(1)), 1);
+        assert_eq!(Variant::Wb.mode(0b1111, Some(5)), 3);
+        assert_eq!(Variant::Nb.mode(1 << 2, Some(7)), 2);
+    }
+
+    #[test]
+    fn resampler_keeps_speech_band_and_removes_aliases() {
+        let input = tone(8_000, &[1_000.0], 8_000, 10000.0);
+        let up = Resampler::new(8_000, 16_000).unwrap().process(&input);
+        assert_eq!(up.len(), 2 * input.len());
+        let gain = level(&up[1000..], 16_000, 1_000.0) / level(&input[500..], 8_000, 1_000.0);
+        assert!(
+            (0.89..1.12).contains(&gain),
+            "upsampled 1 kHz gain {gain:.3}"
+        );
+        let image = level(&up[1000..], 16_000, 7_000.0) / level(&up[1000..], 16_000, 1_000.0);
+        assert!(image < 0.01, "7 kHz image at {image:.4}");
+
+        let wide = tone(16_000, &[1_000.0], 16_000, 10000.0);
+        let down = Resampler::new(16_000, 8_000).unwrap().process(&wide);
+        assert_eq!(down.len(), wide.len() / 2);
+        let gain = level(&down[500..], 8_000, 1_000.0) / level(&wide[1000..], 16_000, 1_000.0);
+        assert!(
+            (0.89..1.12).contains(&gain),
+            "downsampled 1 kHz gain {gain:.3}"
+        );
+        // 6 kHz cannot exist at 8 kHz; unfiltered it would alias to 2 kHz.
+        let high = tone(16_000, &[6_000.0], 16_000, 10000.0);
+        let down = Resampler::new(16_000, 8_000).unwrap().process(&high);
+        let alias = level(&down[500..], 8_000, 2_000.0) / 10000.0;
+        assert!(alias < 0.01, "6 kHz aliased at {alias:.4}");
+    }
+
+    #[test]
+    fn wb_to_pcmu_keeps_a_continuous_timeline() -> Result<()> {
+        let wb = Codec::AmrWb { modes: ALL_MODES };
+        let mut encoder = AmrEncoder::new(Variant::Wb)?;
+        let mut pipe = Pipe::new(wb, Codec::Pcmu)?;
+        let frame = encoder.encode(&tone(16_000, &[700.0], 2 * FRAME, 8000.0), 2);
+        let mut sent = Vec::new();
+        for ts in [1000u32, 1320, 1640, 2920] {
+            let bytes = packet(96, ts, &frame);
+            let output = pipe.push(&Packet::parse(&bytes).unwrap(), None).unwrap();
+            sent.extend(
+                output
+                    .packets
+                    .into_iter()
+                    .map(|(marker, ts, payload)| (marker, ts, payload.len())),
+            );
+        }
+        // 16 kHz timestamps become 8 kHz ones; the jump at 2920 starts a new talkspurt.
+        assert_eq!(
+            sent,
+            [
+                (true, 1000, 160),
+                (false, 1160, 160),
+                (false, 1320, 160),
+                (true, 1960, 160)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pcmu_to_wb_packs_20_ms_frames_at_16_khz() -> Result<()> {
+        let wb = Codec::AmrWb { modes: 0b1111 };
+        let mut pipe = Pipe::new(Codec::Pcmu, wb)?;
+        let audio: Vec<u8> = tone(8_000, &[500.0], 4 * FRAME, 8000.0)
+            .into_iter()
+            .map(pcm_to_ulaw)
+            .collect();
+        let mut sent = Vec::new();
+        // 10 ms packets: two make one AMR-WB frame.
+        for (index, chunk) in audio.chunks(80).enumerate() {
+            let bytes = packet(0, 4000 + 80 * index as u32, chunk);
+            let output = pipe.push(&Packet::parse(&bytes).unwrap(), None).unwrap();
+            sent.extend(
+                output
+                    .packets
+                    .into_iter()
+                    .map(|(marker, ts, payload)| (marker, ts, payload[1])),
+            );
+        }
+        // mode-set 0..3 allows at most mode 3 (14.25 kbit/s): ToC 0x1c.
+        assert_eq!(
+            sent,
+            [
+                (true, 4000, 0x1c),
+                (false, 4320, 0x1c),
+                (false, 4640, 0x1c),
+                (false, 4960, 0x1c)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn l16_to_nb_downsamples_and_rescales_timestamps() -> Result<()> {
+        let nb = Codec::Amr { modes: ALL_MODES };
+        let mut pipe = Pipe::new(Codec::L16, nb)?;
+        let audio: Vec<u8> = tone(16_000, &[500.0], 2 * FRAME, 8000.0)
+            .into_iter()
+            .flat_map(i16::to_be_bytes)
+            .collect();
+        let mut sent = Vec::new();
+        for ts in [0u32, 320] {
+            let bytes = packet(97, ts, &audio);
+            let output = pipe.push(&Packet::parse(&bytes).unwrap(), None).unwrap();
+            sent.extend(
+                output
+                    .packets
+                    .into_iter()
+                    .map(|(marker, ts, payload)| (marker, ts, payload.len())),
+            );
+        }
+        assert_eq!(sent, [(true, 0, 33), (false, 160, 33)]);
         Ok(())
     }
 }

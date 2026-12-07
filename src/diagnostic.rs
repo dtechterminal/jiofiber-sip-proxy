@@ -14,11 +14,16 @@ use tokio::{
 use crate::{
     config::{Network, SipConfig},
     invite::{Invitation, InviteEvent},
-    rtp::{self, FRAME, Packet, Relay, Sequencer},
-    sdp::{self, Description, Side},
+    rtp::{Packet, Relay, Sequencer},
+    sdp::{self, Description, L16_PT, Side},
     sip::{self, Frame, INVITE_TIMEOUT, Message},
-    upstream::{Registration, Upstream},
+    upstream::{ALLOW, Registration, Upstream},
 };
+
+/// The diagnostic leg runs at 16 kHz (L16), so a wideband IMS call keeps its full band.
+const RATE: u32 = 16_000;
+/// Samples in 20 ms at `RATE`.
+const SAMPLES: usize = 320;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Play {
@@ -28,7 +33,9 @@ enum Play {
     Stop,
 }
 
-fn melody() -> Vec<u8> {
+/// A short melody, then a 3-second sweep from 300 Hz to 7 kHz: on a wideband call the
+/// sweep stays audible to the end; on a narrowband one it fades out above about 3.4 kHz.
+fn melody() -> Vec<i16> {
     let notes = [
         (523, 300),
         (523, 300),
@@ -45,14 +52,25 @@ fn melody() -> Vec<u8> {
         (587, 300),
         (523, 600),
     ];
+    let rate = f64::from(RATE);
     let mut audio = Vec::new();
     for (hz, ms) in notes {
-        audio.extend((0..8 * ms).map(|i| {
-            let phase = std::f64::consts::TAU * f64::from(hz * i) / 8000.0;
-            rtp::pcm_to_ulaw((12800.0 * phase.sin()) as i16)
+        audio.extend((0..RATE as usize / 1000 * ms).map(|i| {
+            let phase = std::f64::consts::TAU * f64::from(hz) * i as f64 / rate;
+            (12800.0 * phase.sin()) as i16
         }));
-        audio.extend([0xff; FRAME]);
+        audio.extend([0; SAMPLES]);
     }
+    audio.extend([0; 10 * SAMPLES]);
+    let (start, end, seconds) = (300.0f64, 7000.0f64, 3.0);
+    let growth = (end / start).ln() / seconds;
+    audio.extend((0..(seconds * rate) as usize).map(|i| {
+        let t = i as f64 / rate;
+        let phase = std::f64::consts::TAU * start * ((growth * t).exp() - 1.0) / growth;
+        (9000.0 * phase.sin()) as i16
+    }));
+    let frames = audio.len().div_ceil(SAMPLES);
+    audio.resize(frames * SAMPLES, 0);
     audio
 }
 
@@ -62,7 +80,7 @@ async fn audio(
     mut play: watch::Receiver<Play>,
 ) -> Result<Vec<u8>> {
     let melody = melody();
-    let melody_frames = melody.len() / FRAME;
+    let melody_frames = melody.len() / SAMPLES;
     let mut ticks = interval(Duration::from_millis(20));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut mode = Play::Wait;
@@ -81,8 +99,9 @@ async fn audio(
             }
             received = socket.recv_from(&mut packet) => {
                 let (len, peer) = received?;
-                if recording.len() < 2_000_000 && peer == relay && let Some(packet) = Packet::parse(&packet[..len]) && packet.pt == 0 {
-                    recording.extend(packet.payload.iter().flat_map(|&sample| rtp::ulaw_to_pcm(sample).to_le_bytes()));
+                if recording.len() < 4_000_000 && peer == relay && let Some(packet) = Packet::parse(&packet[..len]) && packet.pt == L16_PT {
+                    // L16 is big-endian on the wire; WAV is little-endian.
+                    recording.extend(packet.payload.chunks_exact(2).flat_map(|pair| [pair[1], pair[0]]));
                 }
             }
             _ = ticks.tick() => {
@@ -94,11 +113,12 @@ async fn audio(
                     _ => None,
                 };
                 if let Some(index) = index {
-                    let offset = index * FRAME;
-                    let bytes = seq.packet(0, index == 0, ts, &melody[offset..offset + FRAME]);
+                    let offset = index * SAMPLES;
+                    let payload: Vec<u8> = melody[offset..offset + SAMPLES].iter().flat_map(|sample| sample.to_be_bytes()).collect();
+                    let bytes = seq.packet(L16_PT, index == 0, ts, &payload);
                     socket.send_to(&bytes, relay).await?;
                 }
-                ts = ts.wrapping_add(FRAME as u32);
+                ts = ts.wrapping_add(SAMPLES as u32);
                 frame += 1;
             }
         }
@@ -114,8 +134,8 @@ async fn wav(path: &Path, mut pcm: Vec<u8>) -> Result<()> {
     file.extend_from_slice(&16u32.to_le_bytes());
     file.extend_from_slice(&1u16.to_le_bytes());
     file.extend_from_slice(&1u16.to_le_bytes());
-    file.extend_from_slice(&8000u32.to_le_bytes());
-    file.extend_from_slice(&16000u32.to_le_bytes());
+    file.extend_from_slice(&RATE.to_le_bytes());
+    file.extend_from_slice(&(2 * RATE).to_le_bytes());
     file.extend_from_slice(&2u16.to_le_bytes());
     file.extend_from_slice(&16u16.to_le_bytes());
     file.extend_from_slice(b"data");
@@ -144,7 +164,7 @@ pub async fn call(
     )
     .await?;
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let local = sdp::offer(socket.local_addr()?, Side::Local);
+    let local = sdp::offer_l16(socket.local_addr()?);
     relay.set(
         Side::Local,
         Description::parse(local.as_bytes(), Side::Local, false)?,
@@ -169,6 +189,7 @@ pub async fn call(
     tokio::pin!(stop);
     let mut saved = None;
     let mut remote_ended = false;
+    let mut sdp_version = 1;
     let result = async {
         loop {
             tokio::select! {
@@ -203,15 +224,33 @@ pub async fn call(
                     }
                     if let Some(method) = msg.method() {
                         if !msg.valid_request() || method == "ACK" { continue; }
-                        let dialog = invite.dialog.as_ref().is_some_and(|dialog| dialog.matches(&msg));
-                        let (status, reason) = match (method, dialog) {
-                            ("OPTIONS", _) | ("BYE", true) => (200, "OK"),
-                            ("UPDATE", true) if msg.body.is_empty() => (200, "OK"),
-                            ("INVITE" | "UPDATE", true) => (488, "Not Acceptable Here"),
-                            _ => (481, "Call/Transaction Does Not Exist"),
+                        // IMS sends UPDATEs on the early dialog too (before the 2xx), for
+                        // example to switch between AMR and AMR-WB while the far end rings.
+                        // Rejecting them makes IMS fail the call with a 500.
+                        let ours = msg.header("Call-ID") == invite.request.header("Call-ID");
+                        let reply = match method {
+                            "OPTIONS" => Message::response(&msg, 200, "OK", Some(&sip::id())),
+                            "BYE" if ours => Message::response(&msg, 200, "OK", None),
+                            "UPDATE" | "INVITE" if ours && !msg.body.is_empty() => {
+                                match Description::parse(&msg.body, Side::Upstream, false) {
+                                    Ok(media) if relay.set(Side::Upstream, media).is_ok() => {
+                                        sdp_version += 1;
+                                        has_media = true;
+                                        eprintln!("{method} from IMS: media now {}", media.audio.codec.name());
+                                        let mut reply = Message::response(&msg, 200, "OK", None);
+                                        reply.add("Contact", &upstream.endpoint.contact);
+                                        reply.add("Allow", ALLOW);
+                                        reply.set_sdp(media.answer_update(relay.upstream, sdp_version, &msg.body));
+                                        reply
+                                    }
+                                    _ => Message::response(&msg, 488, "Not Acceptable Here", None),
+                                }
+                            }
+                            "UPDATE" if ours => Message::response(&msg, 200, "OK", None),
+                            _ => Message::response(&msg, 481, "Call/Transaction Does Not Exist", Some(&sip::id())),
                         };
-                        upstream.send(&Message::response(&msg, status, reason, Some(&sip::id()))).await?;
-                        if method == "BYE" && dialog { remote_ended = true; break; }
+                        upstream.send(&reply).await?;
+                        if method == "BYE" && ours { remote_ended = true; break; }
                         continue;
                     }
                     let (event, requests) = invite.handle(&msg, Some(cfg))?;
@@ -219,6 +258,7 @@ pub async fn call(
                     match event {
                         InviteEvent::Progress(code) if code > 100 && !msg.body.is_empty() && !answered && !cancelling => {
                             if let Ok(remote) = Description::parse(&msg.body, Side::Upstream, true) && relay.set(Side::Upstream, remote).is_ok() {
+                                eprintln!("{code} from IMS: media {}", remote.audio.codec.name());
                                 has_media = true;
                                 play.send_if_modified(|state| {
                                     if *state == Play::Wait { *state = Play::Early; true } else { false }
@@ -233,7 +273,9 @@ pub async fn call(
                         InviteEvent::Answer => {
                             if cancelling { break; }
                             if !msg.body.is_empty() {
-                                relay.set(Side::Upstream, Description::parse(&msg.body, Side::Upstream, true)?)?;
+                                let remote = Description::parse(&msg.body, Side::Upstream, true)?;
+                                eprintln!("Answer from IMS: media {}", remote.audio.codec.name());
+                                relay.set(Side::Upstream, remote)?;
                                 has_media = true;
                             }
                             ensure!(has_media, "no RTP session established");
