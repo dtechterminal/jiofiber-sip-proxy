@@ -36,7 +36,31 @@ fn main() {
     bindings
         .write_to_file(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("amr.rs"))
         .expect("write AMR codec bindings");
+    build_opus();
     build_evs();
+}
+
+/// Links libopus (the phone leg's wideband codec) and generates its bindings.
+fn build_opus() {
+    let library = pkg_config::probe_library("opus")
+        .unwrap_or_else(|error| panic!("install the Opus development package: {error}"));
+    let bindings = bindgen::Builder::default()
+        .header_contents("opus_wrapper.h", "#include <opus.h>\n")
+        .clang_args(
+            library
+                .include_paths
+                .iter()
+                .map(|path| format!("-I{}", path.display())),
+        )
+        .allowlist_function("opus_(encoder|decoder)_(create|destroy|ctl)|opus_encode|opus_decode")
+        .allowlist_var("OPUS_.*")
+        .generate_comments(false)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate()
+        .expect("generate Opus bindings");
+    bindings
+        .write_to_file(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("opus.rs"))
+        .expect("write Opus bindings");
 }
 
 /// Compiles the 3GPP EVS floating-point reference code (TS 26.443) with `evs/shim.c`.
