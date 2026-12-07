@@ -97,7 +97,7 @@ async fn run() -> Result<()> {
         sdp::set_wideband(network.amr_wb);
         let cfg = provision().await?;
         let instance = network.instance.clone().unwrap_or_else(gen_instance);
-        return diagnostic::call(&cfg, &network, &instance, number, Path::new(path)).await;
+        return diagnostic::session(&cfg, &network, &instance, number, Path::new(path)).await;
     }
     run_bridge().await
 }

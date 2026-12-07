@@ -11,7 +11,7 @@ native-tls = "0.2"
 quick-xml = "0.38"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 time = { version = "0.3", features = ["formatting"] }
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-std", "fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-native-tls = "0.3"
 uuid = { version = "1", features = ["v4"] }
 

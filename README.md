@@ -285,7 +285,7 @@ discovers from the ONT and applies config live (no restart).
 | `TLS_INSECURE` | `0` | Set `1` to skip IMS TLS certificate validation (for private/self-signed ISP endpoints) |
 | `SIP_DEBUG_REGISTER` | — | Set `1` to log outgoing `REGISTER` messages (includes identities and Digest auth) |
 | `SIP_DEBUG` | — | Set `1` to log every SIP message on the IMS leg, both directions (includes identities and Digest auth) |
-| `AMR_WB` | `1` | AMR-WB on the IMS leg. Set `0` to offer and accept AMR-NB and G.711 only |
+| `AMR_WB` | `1` | AMR-WB (HD voice) on the IMS leg: calls are offered as AMR-WB + PCMU, and AMR-NB is accepted when IMS offers it. Set `0` to offer AMR-NB + PCMU |
 
 > The SIP instance id in the Contact is the device token — derived from `DEVICE_SERIAL`,
 > or taken from `DEVICE_TOKEN` if you set it.
@@ -312,7 +312,10 @@ jiofiber-sip-proxy provision
 `call` places a test call — a way to verify the IMS leg without a phone. When answered it
 plays a melody, then a 300 Hz → 7 kHz sweep (on an AMR-WB call the sweep stays audible to
 the end; on AMR-NB it fades above about 3.4 kHz), and records the far end to a 16 kHz WAV,
-default `/tmp/jio_recording.wav`. It logs the codec IMS picks at each step.
+default `/tmp/jio_recording.wav`. It logs the codec IMS picks at each step. After the call it
+stays registered and places another call for each `NUMBER [WAV_PATH]` line on stdin, so repeated
+tests reuse one provisioning and one IMS registration (Jio throttles repeated logins); it exits
+when stdin closes.
 
 ---
 
