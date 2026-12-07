@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     evs::{self, EvsDecoder, EvsEncoder},
+    opus::{OpusDecoder, OpusEncoder},
     sdp::{ALL_MODES, Codec, Description, Side},
 };
 
@@ -308,15 +309,38 @@ impl Resampler {
     }
 }
 
+/// The PCM rate `codec` is decoded to or encoded from in a pipe whose other end is `other`.
+/// EVS and Opus meet at 48 kHz, so super-wideband audio passes between them; Opus otherwise
+/// runs at the other codec's rate, so no resampling is needed on its side.
+fn pcm_rate(codec: Codec, other: Codec) -> u32 {
+    match (codec, other) {
+        (Codec::Evs { .. } | Codec::Opus, Codec::Evs { .. } | Codec::Opus) => 48_000,
+        (Codec::Opus, other) => other.clock(),
+        (codec, _) => codec.clock(),
+    }
+}
+
+/// Converts a timestamp distance between RTP clocks (or PCM rates). All the rates used
+/// here are 8, 16 or 48 kHz, so one divides the other.
+fn rescale(value: u32, from: u32, to: u32) -> u32 {
+    if to >= from {
+        value.wrapping_mul(to / from)
+    } else {
+        value / (from / to)
+    }
+}
+
 enum Decoder {
     Amr(AmrDecoder),
     Evs(EvsDecoder),
+    Opus(OpusDecoder),
 }
 
 impl Decoder {
-    fn new(codec: Codec) -> Result<Option<Self>> {
+    fn new(codec: Codec, rate: u32) -> Result<Option<Self>> {
         Ok(match codec {
-            Codec::Evs { hf_only, .. } => Some(Self::Evs(EvsDecoder::new(hf_only)?)),
+            Codec::Evs { hf_only, .. } => Some(Self::Evs(EvsDecoder::new(hf_only, rate)?)),
+            Codec::Opus => Some(Self::Opus(OpusDecoder::new(rate)?)),
             _ => Variant::of(codec)
                 .map(AmrDecoder::new)
                 .transpose()?
@@ -328,20 +352,22 @@ impl Decoder {
 enum Encoder {
     Amr(AmrEncoder),
     Evs(EvsEncoder),
+    Opus(OpusEncoder),
 }
 
 impl Encoder {
-    fn new(codec: Codec) -> Result<Option<Self>> {
+    fn new(codec: Codec, rate: u32) -> Result<Option<Self>> {
         Ok(match codec {
             Codec::Evs { hf_only, .. } => {
-                let rate = codec.evs_rate().context("no EVS rate to send")?;
-                let band = if codec.evs_band() == 0 {
-                    evs::Band::Narrow
-                } else {
-                    evs::Band::Wide
+                let bitrate = codec.evs_rate().context("no EVS rate to send")?;
+                let band = match codec.evs_band() {
+                    0 => evs::Band::Narrow,
+                    1 => evs::Band::Wide,
+                    _ => evs::Band::SuperWide,
                 };
-                Some(Self::Evs(EvsEncoder::new(rate, band, hf_only)?))
+                Some(Self::Evs(EvsEncoder::new(bitrate, band, hf_only, rate)?))
             }
+            Codec::Opus => Some(Self::Opus(OpusEncoder::new(rate)?)),
             _ => Variant::of(codec)
                 .map(AmrEncoder::new)
                 .transpose()?
@@ -352,9 +378,11 @@ impl Encoder {
 
 /// One media direction that needs decoding: audio is decoded to PCM, resampled to the
 /// destination rate and re-encoded in 20 ms frames on a continuous destination timeline.
+/// The PCM rates (see `pcm_rate`) can differ from the RTP clocks, as Opus's always does.
 struct Pipe {
     from: Codec,
     to: Codec,
+    to_rate: u32,
     decoder: Option<Decoder>,
     encoder: Option<Encoder>,
     resampler: Option<Resampler>,
@@ -374,12 +402,15 @@ struct Output {
 
 impl Pipe {
     fn new(from: Codec, to: Codec) -> Result<Self> {
+        let from_rate = pcm_rate(from, to);
+        let to_rate = pcm_rate(to, from);
         Ok(Self {
             from,
             to,
-            decoder: Decoder::new(from)?,
-            encoder: Encoder::new(to)?,
-            resampler: Resampler::new(from.clock(), to.clock()),
+            to_rate,
+            decoder: Decoder::new(from, from_rate)?,
+            encoder: Encoder::new(to, to_rate)?,
+            resampler: Resampler::new(from_rate, to_rate),
             pcm: Vec::new(),
             start: 0,
             marker: true,
@@ -389,8 +420,8 @@ impl Pipe {
     }
 
     fn frame(&self) -> usize {
-        // 20 ms at the destination rate.
-        self.to.clock() as usize / 50
+        // 20 ms at the destination PCM rate.
+        self.to_rate as usize / 50
     }
 
     /// Feeds one received packet, encoding with the far end's mode `request` when it is
@@ -405,7 +436,7 @@ impl Pipe {
                 .chunks_exact(2)
                 .map(|pair| i16::from_be_bytes([pair[0], pair[1]]))
                 .collect(),
-            Codec::Amr { .. } | Codec::AmrWb { .. } | Codec::Evs { .. } => {
+            Codec::Amr { .. } | Codec::AmrWb { .. } | Codec::Evs { .. } | Codec::Opus => {
                 match self.decoder.as_mut()? {
                     Decoder::Amr(decoder) => {
                         let decoded = decoder.decode(packet.payload)?;
@@ -413,6 +444,7 @@ impl Pipe {
                         decoded.pcm
                     }
                     Decoder::Evs(decoder) => decoder.decode(packet.payload)?,
+                    Decoder::Opus(decoder) => decoder.decode(packet.payload)?,
                 }
             }
         };
@@ -423,14 +455,14 @@ impl Pipe {
         // Place the audio on the destination timeline. Any jump in the source timestamps,
         // or a marker, starts a new talkspurt there; buffered samples before it are dropped.
         let (source, destination) = *self.origin.get_or_insert((packet.ts, packet.ts));
-        let elapsed = packet.ts.wrapping_sub(source);
-        let elapsed = match (self.from.clock(), self.to.clock()) {
-            (from, to) if from == to => elapsed,
-            (from, to) if to > from => elapsed.wrapping_mul(to / from),
-            (from, to) => elapsed / (from / to),
-        };
+        let elapsed = rescale(
+            packet.ts.wrapping_sub(source),
+            self.from.clock(),
+            self.to.clock(),
+        );
         let position = destination.wrapping_add(elapsed);
-        if !self.primed || position != self.start.wrapping_add(self.pcm.len() as u32) {
+        let buffered = rescale(self.pcm.len() as u32, self.to_rate, self.to.clock());
+        if !self.primed || position != self.start.wrapping_add(buffered) {
             self.pcm.clear();
             self.start = position;
             self.marker = true;
@@ -440,6 +472,7 @@ impl Pipe {
         self.pcm.extend(pcm);
         let mut out = Vec::new();
         let frame = self.frame();
+        let ticks = self.to.clock() / 50;
         let mut consumed = 0;
         while self.pcm.len() - consumed >= frame {
             let chunk = &self.pcm[consumed..consumed + frame];
@@ -463,13 +496,18 @@ impl Pipe {
                     let Some(Encoder::Evs(encoder)) = self.encoder.as_mut() else {
                         unreachable!("EVS destination has an EVS encoder");
                     };
-                    debug_assert_eq!(chunk.len(), evs::SAMPLES);
+                    encoder.encode(chunk)
+                }
+                Codec::Opus => {
+                    let Some(Encoder::Opus(encoder)) = self.encoder.as_mut() else {
+                        unreachable!("Opus destination has an Opus encoder");
+                    };
                     encoder.encode(chunk)
                 }
             };
             out.push((self.marker, self.start, payload));
             self.marker = false;
-            self.start = self.start.wrapping_add(frame as u32);
+            self.start = self.start.wrapping_add(ticks);
             consumed += frame;
         }
         self.pcm.drain(..consumed);
@@ -518,6 +556,7 @@ impl Stats {
 
 fn describe(codec: Codec) -> String {
     match codec {
+        Codec::Opus => "Opus".to_owned(),
         Codec::Evs { .. } => match codec.evs_rate() {
             Some(rate) => format!("EVS ({:.1} kbit/s sent)", f64::from(rate) / 1000.0),
             None => "EVS".to_owned(),
@@ -818,7 +857,11 @@ async fn relay(
             }
             stats.local_in.fetch_add(1, Ordering::Relaxed);
             let target = upstream_peer.audio;
-            stats.note(format!("IMS {}", describe(target.codec)));
+            stats.note(format!(
+                "IMS {} with phone {}",
+                describe(target.codec),
+                describe(source)
+            ));
             let packets = if byte_mapped(source, target.codec) {
                 vec![(
                     packet.marker,
@@ -1138,16 +1181,16 @@ mod tests {
 
     #[test]
     fn evs_round_trip_keeps_wideband_content() -> Result<()> {
-        let mut encoder = EvsEncoder::new(24_400, evs::Band::Wide, false)?;
-        let mut decoder = EvsDecoder::new(false)?;
-        let input = tone(16_000, &[700.0, 5_000.0], 50 * evs::SAMPLES, 12000.0);
+        let mut encoder = EvsEncoder::new(24_400, evs::Band::Wide, false, 16_000)?;
+        let mut decoder = EvsDecoder::new(false, 16_000)?;
+        let input = tone(16_000, &[700.0, 5_000.0], 50 * 2 * FRAME, 12000.0);
         let mut output = Vec::new();
-        for frame in input.chunks_exact(evs::SAMPLES) {
+        for frame in input.chunks_exact(2 * FRAME) {
             let payload = encoder.encode(frame);
             // Compact format: 24.4 kbit/s is 488 bits, with no header.
             assert_eq!(payload.len(), 61);
             let pcm = decoder.decode(&payload).unwrap();
-            assert_eq!(pcm.len(), evs::SAMPLES);
+            assert_eq!(pcm.len(), 2 * FRAME);
             output.extend(pcm);
         }
         let tail = &output[output.len() / 2..];
@@ -1161,26 +1204,32 @@ mod tests {
 
     #[test]
     fn evs_header_full_payloads_carry_a_toc_byte() -> Result<()> {
-        let mut encoder = EvsEncoder::new(13_200, evs::Band::Wide, true)?;
-        let speech = tone(16_000, &[700.0], evs::SAMPLES, 8000.0);
+        let mut encoder = EvsEncoder::new(13_200, evs::Band::Wide, true, 16_000)?;
+        let speech = tone(16_000, &[700.0], 2 * FRAME, 8000.0);
         let payload = encoder.encode(&speech);
         // ToC: EVS primary, frame type 4 (13.2 kbit/s), then 264 bits.
         assert_eq!(payload.len(), 34);
         assert_eq!(payload[0], 0x04);
         for header_full in [true, false] {
-            let mut decoder = EvsDecoder::new(header_full)?;
-            assert_eq!(decoder.decode(&payload).unwrap().len(), evs::SAMPLES);
+            let mut decoder = EvsDecoder::new(header_full, 16_000)?;
+            assert_eq!(decoder.decode(&payload).unwrap().len(), 2 * FRAME);
         }
         // A NO_DATA frame decodes to nothing; garbage does not decode.
-        assert_eq!(EvsDecoder::new(true)?.decode(&[0x0f]).unwrap().len(), 0);
-        assert!(EvsDecoder::new(false)?.decode(&[0x77; 3]).is_none());
+        assert_eq!(
+            EvsDecoder::new(true, 16_000)?
+                .decode(&[0x0f])
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(EvsDecoder::new(false, 16_000)?.decode(&[0x77; 3]).is_none());
         Ok(())
     }
 
     #[test]
     fn l16_to_evs_sends_20_ms_compact_frames() -> Result<()> {
         let mut pipe = Pipe::new(Codec::L16, evs(false))?;
-        let audio: Vec<u8> = tone(16_000, &[500.0], evs::SAMPLES, 8000.0)
+        let audio: Vec<u8> = tone(16_000, &[500.0], 2 * FRAME, 8000.0)
             .into_iter()
             .flat_map(i16::to_be_bytes)
             .collect();
@@ -1201,9 +1250,9 @@ mod tests {
 
     #[test]
     fn evs_to_pcmu_rescales_timestamps() -> Result<()> {
-        let mut encoder = EvsEncoder::new(24_400, evs::Band::Wide, false)?;
+        let mut encoder = EvsEncoder::new(24_400, evs::Band::Wide, false, 16_000)?;
         let mut pipe = Pipe::new(evs(false), Codec::Pcmu)?;
-        let frame = encoder.encode(&tone(16_000, &[700.0], evs::SAMPLES, 8000.0));
+        let frame = encoder.encode(&tone(16_000, &[700.0], 2 * FRAME, 8000.0));
         let mut sent = Vec::new();
         for ts in [3200u32, 3520] {
             let bytes = packet(110, ts, &frame);
@@ -1216,6 +1265,142 @@ mod tests {
             );
         }
         assert_eq!(sent, [(true, 3200, 160), (false, 3360, 160)]);
+        Ok(())
+    }
+
+    /// Share of `signal`'s energy above `hz` (sampled at 48 kHz), by a windowed-sinc high-pass.
+    fn energy_above(signal: &[i16], hz: f64) -> f64 {
+        const TAPS: usize = 255;
+        let cutoff = hz / 48_000.0;
+        let middle = (TAPS - 1) as f64 / 2.0;
+        let taps: Vec<f64> = (0..TAPS)
+            .map(|n| {
+                let x = n as f64 - middle;
+                let low = if x == 0.0 {
+                    2.0 * cutoff
+                } else {
+                    (std::f64::consts::TAU * cutoff * x).sin() / (std::f64::consts::PI * x)
+                };
+                let window =
+                    0.54 - 0.46 * (std::f64::consts::TAU * n as f64 / (TAPS - 1) as f64).cos();
+                (if x == 0.0 { 1.0 } else { 0.0 }) - low * window
+            })
+            .collect();
+        let samples: Vec<f64> = signal.iter().map(|&x| f64::from(x)).collect();
+        let total: f64 = samples.iter().map(|x| x * x).sum();
+        let high: f64 = samples
+            .windows(TAPS)
+            .map(|window| {
+                window
+                    .iter()
+                    .zip(&taps)
+                    .map(|(x, h)| x * h)
+                    .sum::<f64>()
+                    .powi(2)
+            })
+            .sum();
+        high / total
+    }
+
+    #[test]
+    fn evs_and_opus_carry_super_wideband_both_ways() -> Result<()> {
+        // 48 kHz audio with content at 700 Hz, 3 kHz, 9 kHz and 12 kHz.
+        let input = tone(
+            48_000,
+            &[700.0, 3_000.0, 9_000.0, 12_000.0],
+            100 * 960,
+            12000.0,
+        );
+        let reference = energy_above(&input[input.len() / 2..], 8_000.0);
+
+        // Opus from the phone to EVS for IMS: 960-tick Opus timestamps become 320-tick EVS ones.
+        let mut phone = OpusEncoder::new(48_000)?;
+        let mut up = Pipe::new(Codec::Opus, evs(false))?;
+        let mut ims = EvsDecoder::new(false, 48_000)?;
+        let mut heard = Vec::new();
+        let mut stamps = Vec::new();
+        for (index, chunk) in input.chunks_exact(960).enumerate() {
+            let bytes = packet(123, 960 * index as u32, &phone.encode(chunk));
+            for (_, ts, payload) in up
+                .push(&Packet::parse(&bytes).unwrap(), None)
+                .unwrap()
+                .packets
+            {
+                assert_eq!(payload.len(), 61);
+                stamps.push(ts);
+                heard.extend(ims.decode(&payload).unwrap());
+            }
+        }
+        assert_eq!(&stamps[..3], &[0, 320, 640]);
+        let ratio = energy_above(&heard[heard.len() / 2..], 8_000.0) / reference;
+        assert!(
+            ratio > 0.3,
+            "IMS hears {ratio:.2} of the energy above 8 kHz"
+        );
+
+        // EVS from IMS to Opus for the phone.
+        let mut far = EvsEncoder::new(24_400, evs::Band::SuperWide, false, 48_000)?;
+        let mut down = Pipe::new(evs(false), Codec::Opus)?;
+        let mut handset = OpusDecoder::new(48_000)?;
+        let mut heard = Vec::new();
+        let mut stamps = Vec::new();
+        for (index, chunk) in input.chunks_exact(960).enumerate() {
+            let bytes = packet(110, 5_000 + 320 * index as u32, &far.encode(chunk));
+            for (_, ts, payload) in down
+                .push(&Packet::parse(&bytes).unwrap(), None)
+                .unwrap()
+                .packets
+            {
+                stamps.push(ts);
+                heard.extend(handset.decode(&payload).unwrap());
+            }
+        }
+        assert_eq!(&stamps[..3], &[5_000, 5_960, 6_920]);
+        let ratio = energy_above(&heard[heard.len() / 2..], 8_000.0) / reference;
+        assert!(
+            ratio > 0.3,
+            "the phone hears {ratio:.2} of the energy above 8 kHz"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opus_meets_narrowband_and_wideband_at_their_own_rates() -> Result<()> {
+        // PCMU from IMS: Opus runs at 8 kHz, and timestamps scale by six.
+        let mut down = Pipe::new(Codec::Pcmu, Codec::Opus)?;
+        let mut sent = Vec::new();
+        for ts in [800u32, 960] {
+            let bytes = packet(0, ts, &[0xff; FRAME]);
+            for (marker, ts, payload) in down
+                .push(&Packet::parse(&bytes).unwrap(), None)
+                .unwrap()
+                .packets
+            {
+                assert!(!payload.is_empty());
+                sent.push((marker, ts));
+            }
+        }
+        assert_eq!(sent, [(true, 800), (false, 1_760)]);
+        // Opus to AMR-WB: Opus runs at 16 kHz, and timestamps scale by a third.
+        let wb = Codec::AmrWb { modes: ALL_MODES };
+        let mut phone = OpusEncoder::new(16_000)?;
+        let mut up = Pipe::new(Codec::Opus, wb)?;
+        let mut sent = Vec::new();
+        for ts in [9_600u32, 10_560] {
+            let bytes = packet(
+                123,
+                ts,
+                &phone.encode(&tone(16_000, &[500.0], 2 * FRAME, 8000.0)),
+            );
+            for (marker, ts, payload) in up
+                .push(&Packet::parse(&bytes).unwrap(), None)
+                .unwrap()
+                .packets
+            {
+                sent.push((marker, ts, payload.len()));
+            }
+        }
+        assert_eq!(sent, [(true, 9_600, 62), (false, 9_920, 62)]);
         Ok(())
     }
 

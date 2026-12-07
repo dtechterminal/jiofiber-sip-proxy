@@ -6,6 +6,7 @@ mod digest;
 mod evs;
 mod invite;
 mod ont;
+mod opus;
 mod provisioner;
 mod rtp;
 mod sdp;
@@ -98,6 +99,7 @@ async fn run() -> Result<()> {
         sdp::Prefs {
             amr_wb: network.amr_wb,
             evs: network.evs,
+            opus: network.opus,
         }
         .set();
         let cfg = provision().await?;
@@ -159,6 +161,7 @@ async fn run_bridge() -> Result<()> {
         sdp::Prefs {
             amr_wb: network.amr_wb,
             evs: network.evs,
+            opus: network.opus,
         }
         .set();
         let instance = network.instance.clone().unwrap_or_else(gen_instance);

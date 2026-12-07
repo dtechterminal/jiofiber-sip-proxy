@@ -165,6 +165,8 @@ pub struct Network {
     pub amr_wb: bool,
     /// Offer and accept EVS (HD+) on the IMS leg (`EVS`, default on; `EVS=0` turns it off).
     pub evs: bool,
+    /// Offer and accept Opus on the phone leg (`OPUS`, default on; `OPUS=0` turns it off).
+    pub opus: bool,
 }
 
 impl Network {
@@ -189,6 +191,7 @@ impl Network {
             debug_sip: optional("SIP_DEBUG").as_deref() == Some("1"),
             amr_wb: optional("AMR_WB").as_deref() != Some("0"),
             evs: optional("EVS").as_deref() != Some("0"),
+            opus: optional("OPUS").as_deref() != Some("0"),
         })
     }
 }

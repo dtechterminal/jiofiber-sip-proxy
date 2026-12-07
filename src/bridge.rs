@@ -1123,6 +1123,7 @@ mod tests {
             debug_sip: false,
             amr_wb: true,
             evs: true,
+            opus: true,
         };
         Ok((cfg, net))
     }

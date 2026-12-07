@@ -2,7 +2,7 @@ FROM --platform=linux/arm64 rust:1.100-bookworm AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       clang libclang-dev libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libssl-dev pkg-config curl unzip \
+       clang libclang-dev libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libopus-dev libssl-dev pkg-config curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -14,7 +14,7 @@ COPY src ./src
 RUN cargo build --locked --release --target aarch64-unknown-linux-gnu
 
 RUN install -Dm755 /app/target/aarch64-unknown-linux-gnu/release/jiofiber-sip-proxy /out/jiofiber-sip-proxy \
-    && for lib in libopencore-amrnb.so.0 libopencore-amrwb.so.0 libvo-amrwbenc.so.0; do \
+    && for lib in libopencore-amrnb.so.0 libopencore-amrwb.so.0 libvo-amrwbenc.so.0 libopus.so.0; do \
          install -Dm755 /usr/lib/aarch64-linux-gnu/$lib /out/$lib; done
 
 FROM scratch
