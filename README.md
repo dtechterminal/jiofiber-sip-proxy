@@ -3,9 +3,10 @@
 Put any standard SIP phone or PBX on your JioFiber landline. The proxy fetches your line's SIP
 credentials from Jio the way the Jio-supplied ONT (a Sercomm JCOW414) does, registers with Jio's
 IMS core as your line, and bridges calls to a plain SIP/UDP device on your LAN. It does all the
-codec work, so the phone only needs G.711.
+codec work, so the phone only needs G.711, or Opus for HD+ all the way to the handset.
 
-- **HD+ and HD voice:** calls with Jio mobiles use EVS (HD+) or AMR-WB (HD) on Jio's side.
+- **HD+ and HD voice:** calls with Jio mobiles use EVS (HD+) or AMR-WB (HD) on Jio's side. A phone
+  with Opus gets the same super-wideband audio.
 - **No manual credentials:** the SIP password is provisioned from Jio and refreshed automatically.
 - **Line takeover:** optionally reads the device identity off your ONT and switches off its own
   voice, so the two don't fight over the line.
@@ -32,7 +33,7 @@ codec work, so the phone only needs G.711.
   Your SIP phone / PBX           jiofiber-sip-proxy                Jio IMS (VoLTE core)
   ────────────────────           ──────────────────                ────────────────────
   SIP over UDP          ◄─────►  back-to-back user agent  ◄─────►  SIP over TLS, IPv6
-  audio: G.711 (PCMU)   ◄─────►  transcoder               ◄─────►  audio: EVS, AMR-WB, AMR-NB, G.711
+  audio: Opus or PCMU   ◄─────►  transcoder               ◄─────►  audio: EVS, AMR-WB, AMR-NB, G.711
                                           │
                                  credentials from Jio's
                                  CCS and ACS servers
@@ -63,7 +64,8 @@ What Jio's IMS actually checks, and what it ignores, is in
 - **Your ONT's identity**, in one of two ways (see [Device identity](#device-identity)):
   - **Automatic:** telnet access to the ONT (`ONT_HOST`). Usually needs no password.
   - **By hand:** the ONT's serial number and TR-069 password.
-- **A SIP phone or PBX** that can register over UDP and speak G.711 µ-law (PCMU).
+- **A SIP phone or PBX** that can register over UDP and speak Opus or G.711 µ-law (PCMU). Opus
+  is needed for HD+ at the handset.
 
 Run the proxy in **one place only**. IMS allows one registration per identity, so the proxy and
 anything else registered as your line (including the ONT itself) will knock each other offline.
@@ -109,7 +111,7 @@ ip -6 addr add 2405:...:1/64 dev <iface> nodad
 
 **Release binary.** Download the archive for your architecture from
 [Releases](https://github.com/dtechterminal/jiofiber-sip-proxy/releases). It contains the binary
-(with EVS compiled in) and the three AMR libraries it links, with their copyright notices. The host
+(with EVS compiled in) and the AMR and Opus libraries it links, with their copyright notices. The host
 needs glibc and OpenSSL 3 (`libssl3` on Debian and Ubuntu; most distributions have it). Keep the
 files together:
 
@@ -149,7 +151,8 @@ Registered with upstream SIP proxy
 
 - **SIP server / outbound proxy:** `LOCAL_ADVERTISE_IP`, port `LOCAL_PORT` (default `5061`), UDP.
 - **Account:** any username and password. The proxy accepts every `REGISTER`.
-- **Codec:** PCMU (G.711 µ-law) first.
+- **Codecs:** enable Opus (for HD+) and PCMU (G.711 µ-law). The proxy picks Opus whenever the
+  phone lists it, in any position.
 - **Dialling:** ten-digit Indian numbers are rewritten to `+91…` automatically.
 - **Incoming calls** go to `DEST_TO_LOCAL`. Without it, the proxy only places calls.
 
@@ -247,11 +250,13 @@ Measured on live calls:
 - **Other operators** connect through Jio's interconnect gateway. Jio negotiates the far side
   itself, and offers the landline only narrowband codecs, so those calls aren't HD whatever the
   proxy offers.
-- **The phone's own leg is G.711.** The mobile shows HD+ and receives a wideband stream, but your
-  voice from the desk phone starts as 8 kHz G.711, so it can't gain the extra bandwidth. To hear the
-  full difference, use [test calls](#test-calls), which play 16 kHz audio.
+- **The phone's leg decides what you hear.** With Opus, the proxy joins EVS and Opus at 48 kHz, so
+  super-wideband audio (up to 14 kHz) reaches the handset and your voice reaches the mobile the
+  same way. With G.711, the phone hears and sends 8 kHz audio: the mobile still shows HD+, but
+  neither side gains the extra bandwidth. Opus with AMR-WB or G.711 on Jio's side runs at those
+  codecs' own rate.
 - To leave EVS or AMR-WB out of the offer, set `EVS=0` or `AMR_WB=0`. With `AMR_WB=0`, AMR-NB is
-  offered in its place.
+  offered in its place. `OPUS=0` keeps the phone's leg on G.711.
 
 ---
 
@@ -331,6 +336,7 @@ All settings are environment variables. The proxy also reads `CONFIG_FILE` when 
 | `DEST_TO_LOCAL` | — | Where incoming calls ring, for example `sip:1001@192.168.1.20:5060`. Without it, incoming calls are refused |
 | `EVS` | `1` | `0` leaves EVS (HD+) out of the IMS offer |
 | `AMR_WB` | `1` | `0` offers AMR-NB in place of AMR-WB (HD) |
+| `OPUS` | `1` | `0` keeps Opus off the phone's leg, which then uses G.711 (PCMU) |
 | `TLS_INSECURE` | `0` | `1` skips IMS TLS certificate checks |
 | `SIP_DEBUG` | — | `1` logs every SIP message on the IMS side, including identities and Digest authentication |
 | `SIP_DEBUG_REGISTER` | — | `1` logs only the outgoing `REGISTER`s |
@@ -349,8 +355,9 @@ All settings are environment variables. The proxy also reads `CONFIG_FILE` when 
 | `resolving SIP proxy … No address` | Builds before NAPTR/SRV discovery: update |
 | IMS TLS handshake fails | Try `TLS_INSECURE=1` if your P-CSCF presents a private certificate |
 | The line keeps dropping, or the ONT's line stops working | Two devices are registering the line. Run the proxy in one place, and let it [take over the line](#taking-over-the-line) |
-| No audio or one-way audio | Put PCMU first on the phone, make sure the phone can reach `LOCAL_ADVERTISE_IP`, and that RTP isn't firewalled |
+| No audio or one-way audio | Try `OPUS=0` (or PCMU only on the phone), make sure the phone can reach `LOCAL_ADVERTISE_IP`, and that RTP isn't firewalled |
 | No HD or HD+ on a Jio mobile | Check `EVS` and `AMR_WB` aren't `0`. Run with `SIP_DEBUG=1` and read the codec in Jio's `183`, `200` and `UPDATE`s. Calls via other operators are narrowband ([why](#call-quality-hd-and-hd)) |
+| The mobile shows HD+ but the desk phone sounds narrowband | Enable Opus on the phone. The `Call media` line logged after each call names both legs' codecs, for example `IMS EVS (24.4 kbit/s sent) with phone Opus` |
 | Build fails: `EVS reference code not found` | Run `scripts/fetch-evs.sh` first, or set `EVS_SOURCE_DIR` |
 
 ---
@@ -362,8 +369,9 @@ Install:
 - Rust
 - Clang and libclang
 - pkg-config, curl and unzip
-- the AMR and OpenSSL development libraries: `libopencore-amrnb-dev libopencore-amrwb-dev
-  libvo-amrwbenc-dev libssl-dev` on Debian, or `opencore-amr vo-amrwbenc` with Homebrew
+- the AMR, Opus and OpenSSL development libraries: `libopencore-amrnb-dev libopencore-amrwb-dev
+  libvo-amrwbenc-dev libopus-dev libssl-dev` on Debian, or `opencore-amr vo-amrwbenc opus` with
+  Homebrew
 
 Then:
 
@@ -390,6 +398,8 @@ not taken from libraries.
 - **OpenCORE AMR-NB** (`libopencore-amrnb`): AMR-NB encoder and decoder. Linked dynamically.
 - **OpenCORE AMR-WB** (`libopencore-amrwb`): AMR-WB decoder. Linked dynamically.
 - **VisualOn AMR-WB** (`libvo-amrwbenc`): AMR-WB encoder. Linked dynamically.
+- **Opus** (`libopus`, BSD licence): Opus encoder and decoder for the phone's leg. Linked
+  dynamically.
 - **3GPP EVS reference code** (TS 26.443, floating point): EVS encoder and decoder.
   - **Build.** Compiled into the binary through the wrapper in `evs/shim.c`. Its symbols are kept
     private, so they can't clash with the AMR libraries.

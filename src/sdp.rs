@@ -9,39 +9,46 @@ use anyhow::{Context, Result, ensure};
 const AMR_PT: u8 = 118;
 const AMR_WB_PT: u8 = 96;
 const EVS_PT: u8 = 110;
+/// The Grandstream default for Opus (and outside the other numbers used here).
+const OPUS_PT: u8 = 123;
 pub const L16_PT: u8 = 97;
 /// No `mode-set` restriction: every mode of the codec is allowed.
 pub const ALL_MODES: u16 = u16::MAX;
 
 static WIDEBAND: AtomicBool = AtomicBool::new(true);
 static EVS: AtomicBool = AtomicBool::new(true);
+static OPUS: AtomicBool = AtomicBool::new(true);
 
-/// Which codecs beyond AMR-NB and G.711 are offered to and accepted from IMS.
+/// Which codecs beyond AMR-NB and G.711 are offered and accepted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Prefs {
-    /// AMR-WB (`AMR_WB`, on by default).
+    /// AMR-WB on the IMS leg (`AMR_WB`, on by default).
     pub amr_wb: bool,
-    /// EVS (`EVS`, on by default).
+    /// EVS on the IMS leg (`EVS`, on by default).
     pub evs: bool,
+    /// Opus on the phone leg (`OPUS`, on by default).
+    pub opus: bool,
 }
 
 impl Prefs {
     pub fn set(self) {
         WIDEBAND.store(self.amr_wb, Ordering::Relaxed);
         EVS.store(self.evs, Ordering::Relaxed);
+        OPUS.store(self.opus, Ordering::Relaxed);
     }
 
     fn current() -> Self {
         Self {
             amr_wb: WIDEBAND.load(Ordering::Relaxed),
             evs: EVS.load(Ordering::Relaxed),
+            opus: OPUS.load(Ordering::Relaxed),
         }
     }
 }
 
 /// EVS bit rates in units of 100 bit/s: 5.9 (source-controlled VBR), then the primary rates.
 const EVS_RATES: [u16; 12] = [59, 72, 80, 96, 132, 164, 244, 320, 480, 640, 960, 1280];
-/// Highest EVS rate this proxy sends: its audio is 16 kHz, where 24.4 kbit/s is plenty.
+/// Highest EVS rate this proxy sends: 24.4 kbit/s carries super-wideband speech well.
 const EVS_MAX_SEND: u16 = 244;
 const EVS_BANDS: [&str; 4] = ["nb", "wb", "swb", "fb"];
 
@@ -59,6 +66,8 @@ pub enum Codec {
     },
     /// 16-bit linear PCM at 16 kHz. Local leg only (the diagnostic call records with it).
     L16,
+    /// Opus, mono, at the 48 kHz RTP clock of RFC 7587. Local leg only.
+    Opus,
     /// EVS (3GPP TS 26.445 payload format). `br` is the allowed bit-rate range in units of
     /// 100 bit/s and `bw` the allowed bandwidth range (0 nb, 1 wb, 2 swb, 3 fb), both for
     /// what the far end receives; `hf_only` means header-full payloads only.
@@ -70,9 +79,10 @@ pub enum Codec {
 }
 
 impl Codec {
-    /// RTP clock rate, which for these codecs is also the audio sample rate.
+    /// RTP clock rate. For all but Opus it is also the audio sample rate.
     pub fn clock(self) -> u32 {
         match self {
+            Self::Opus => 48_000,
             Self::AmrWb { .. } | Self::L16 | Self::Evs { .. } => 16_000,
             Self::Pcmu | Self::Pcma | Self::Amr { .. } => 8_000,
         }
@@ -86,6 +96,7 @@ impl Codec {
             Self::AmrWb { .. } => "AMR-WB",
             Self::L16 => "L16",
             Self::Evs { .. } => "EVS",
+            Self::Opus => "opus",
         }
     }
 
@@ -113,10 +124,11 @@ impl Codec {
             .map(|rate| u32::from(rate) * 100)
     }
 
-    /// The widest EVS bandwidth to send (0 nb, 1 wb): this proxy's audio is 16 kHz.
+    /// The widest EVS bandwidth to send (0 nb, 1 wb, 2 swb), as offered. Super-wideband
+    /// needs 48 kHz audio, which the proxy has only when the phone uses Opus.
     pub fn evs_band(self) -> u8 {
         match self {
-            Self::Evs { bw: (_, high), .. } => high.min(1),
+            Self::Evs { bw: (_, high), .. } => high.min(2),
             _ => 0,
         }
     }
@@ -128,6 +140,7 @@ impl Codec {
             Self::Amr { .. } => Some(AMR_PT),
             Self::AmrWb { .. } => Some(AMR_WB_PT),
             Self::Evs { .. } => Some(EVS_PT),
+            Self::Opus => Some(OPUS_PT),
             Self::Pcma | Self::L16 => None,
         }
     }
@@ -140,6 +153,7 @@ impl Codec {
             Self::AmrWb { .. } => 3,
             Self::L16 => 4,
             Self::Evs { .. } => 5,
+            Self::Opus => 6,
         }
     }
 }
@@ -310,7 +324,7 @@ impl Description {
         let events = pts.iter().copied().find(|pt| {
             *pt >= 96 && (!answer_to_offer || *pt == 101) && mapped(*pt, "telephone-event/8000")
         });
-        let mut formats = pts.into_iter().filter_map(|pt| {
+        let formats = pts.into_iter().filter_map(|pt| {
             let codec = match pt {
                 0 if !rtpmap.contains_key(&pt) || mapped(pt, "PCMU/8000") => Codec::Pcmu,
                 8 if side == Side::Upstream
@@ -334,12 +348,29 @@ impl Description {
                     }
                 }
                 96..=127 if side == Side::Local && mapped(pt, "L16/16000") => Codec::L16,
+                96..=127
+                    if side == Side::Local
+                        && prefs.opus
+                        && rtpmap.get(&pt).is_some_and(|value| opus_mapping(value)) =>
+                {
+                    Codec::Opus
+                }
                 _ => return None,
             };
             Some(Audio { pt, codec })
         });
+        let mut formats = formats.collect::<Vec<_>>();
+        // The phone leg takes Opus wherever the phone lists it: it is the only phone codec
+        // that carries EVS's super-wideband audio.
+        if side == Side::Local
+            && let Some(index) = formats.iter().position(|audio| audio.codec == Codec::Opus)
+        {
+            let opus = formats.remove(index);
+            formats.insert(0, opus);
+        }
+        let mut formats = formats.into_iter();
         let audio = formats.next().context(match side {
-            Side::Local => "local SDP has no supported PCMU audio format",
+            Side::Local => "local SDP has no supported audio format (Opus or PCMU)",
             Side::Upstream => "IMS SDP has no supported audio format",
         })?;
         // Our answer to an incoming offer advertises one codec. An answer to our
@@ -410,6 +441,12 @@ fn precondition_answer(offer: &[u8]) -> String {
         lines.push_str("\r\n");
     }
     lines
+}
+
+/// Opus is always mapped as `opus/48000/2` (RFC 7587), even for mono audio.
+fn opus_mapping(mapping: &str) -> bool {
+    let mapping = mapping.to_ascii_lowercase();
+    mapping == "opus/48000/2" || mapping == "opus/48000"
 }
 
 fn mono_mapping(mapping: &str, codec: &str) -> bool {
@@ -520,6 +557,10 @@ fn offer_with(addr: SocketAddr, side: Side, prefs: Prefs) -> String {
         pt: EVS_PT,
         codec: Codec::EVS_OFFER,
     };
+    let opus = Audio {
+        pt: OPUS_PT,
+        codec: Codec::Opus,
+    };
     // Jio picks the first codec it shares with the far end: EVS gives HD+ on a Jio-to-Jio
     // call. It answers AMR-NB whenever the offer lists it, even after AMR-WB, and moves a
     // call that reached AMR-WB back to NB with an UPDATE; offered without NB, a Jio-to-Jio
@@ -537,7 +578,12 @@ fn offer_with(addr: SocketAddr, side: Side, prefs: Prefs) -> String {
             }
             codecs.push(pcmu);
         }
-        Side::Local => codecs.push(pcmu),
+        Side::Local => {
+            if prefs.opus {
+                codecs.push(opus);
+            }
+            codecs.push(pcmu);
+        }
     }
     let codecs = &codecs[..];
     render(addr, codecs, Some(101), "sendrecv")
@@ -573,6 +619,14 @@ fn render(addr: SocketAddr, codecs: &[Audio], events: Option<u8>, direction: &st
     }
     sdp.push_str("\r\n");
     for Audio { pt, codec } in codecs {
+        if *codec == Codec::Opus {
+            // Mono speech, at any bandwidth up to fullband.
+            let _ = write!(
+                sdp,
+                "a=rtpmap:{pt} opus/48000/2\r\na=fmtp:{pt} maxplaybackrate=48000; sprop-maxcapturerate=48000; stereo=0; sprop-stereo=0\r\n"
+            );
+            continue;
+        }
         let _ = write!(sdp, "a=rtpmap:{pt} {}/{}\r\n", codec.name(), codec.clock());
         if let Codec::Amr { modes } | Codec::AmrWb { modes } = codec {
             let _ = write!(sdp, "a=fmtp:{pt} octet-align=1");
@@ -631,14 +685,17 @@ mod tests {
     const NB: Prefs = Prefs {
         amr_wb: false,
         evs: false,
+        opus: false,
     };
     const WB: Prefs = Prefs {
         amr_wb: true,
         evs: false,
+        opus: false,
     };
     const ALL: Prefs = Prefs {
         amr_wb: true,
         evs: true,
+        opus: true,
     };
 
     #[test]
@@ -808,7 +865,7 @@ mod tests {
             }
         );
         assert_eq!(evs.evs_rate(), Some(24_400));
-        assert_eq!(evs.evs_band(), 1);
+        assert_eq!(evs.evs_band(), 2);
         assert_eq!(parsed.events, Some(101));
         // The same SDP arrives as an UPDATE offer; the answer keeps EVS.
         let offer = Description::parse_with(answer, Side::Upstream, false, ALL)?;
@@ -822,6 +879,49 @@ mod tests {
         ));
         // With EVS turned off it is not accepted.
         assert!(Description::parse_with(answer, Side::Upstream, true, WB).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn phone_leg_prefers_opus_wherever_it_is_listed() -> Result<()> {
+        // A Grandstream offer with its default codec order: G.722, Opus, PCMU, PCMA.
+        let phone = b"v=0\r\nc=IN IP4 192.0.2.1\r\nm=audio 1234 RTP/AVP 9 123 0 8 101\r\na=rtpmap:9 G722/8000\r\na=rtpmap:123 opus/48000/2\r\na=fmtp:123 maxplaybackrate=16000\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\n";
+        let local = Description::parse_with(phone, Side::Local, false, ALL)?;
+        assert_eq!(
+            local.audio,
+            Audio {
+                pt: 123,
+                codec: Codec::Opus
+            }
+        );
+        let answer = local.answer("127.0.0.1:12000".parse()?);
+        assert!(
+            answer.contains("m=audio 12000 RTP/AVP 123 101\r\na=rtpmap:123 opus/48000/2\r\n"),
+            "{answer}"
+        );
+        // With OPUS=0 the same offer gets PCMU.
+        let local = Description::parse_with(phone, Side::Local, false, WB)?;
+        assert_eq!(local.audio.codec, Codec::Pcmu);
+        // IMS never gets Opus.
+        assert!(
+            Description::parse_with(phone, Side::Upstream, false, ALL)?
+                .audio
+                .codec
+                != Codec::Opus
+        );
+
+        // Toward the phone: Opus first, then PCMU.
+        let offer = offer_with("192.0.2.1:4000".parse()?, Side::Local, ALL);
+        assert!(
+            offer.contains("m=audio 4000 RTP/AVP 123 0 101\r\n"),
+            "{offer}"
+        );
+        assert!(offer.contains("a=rtpmap:123 opus/48000/2\r\na=fmtp:123 maxplaybackrate=48000;"));
+        // The phone's answer may number Opus differently.
+        let reply = b"v=0\r\nc=IN IP4 192.0.2.1\r\nm=audio 1234 RTP/AVP 111\r\na=rtpmap:111 OPUS/48000/2\r\n";
+        let parsed = Description::parse_with(reply, Side::Local, true, ALL)?;
+        assert_eq!(parsed.received_codec(111), Some(Codec::Opus));
+        assert_eq!(Codec::Opus.clock(), 48_000);
         Ok(())
     }
 
