@@ -1,17 +1,82 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, Result, ensure};
 
 const AMR_PT: u8 = 118;
+const AMR_WB_PT: u8 = 96;
+pub const L16_PT: u8 = 97;
+/// No `mode-set` restriction: every mode of the codec is allowed.
+pub const ALL_MODES: u16 = u16::MAX;
+
+static WIDEBAND: AtomicBool = AtomicBool::new(true);
+
+/// Whether AMR-WB is offered to and accepted from IMS (`AMR_WB`, on by default).
+pub fn set_wideband(enabled: bool) {
+    WIDEBAND.store(enabled, Ordering::Relaxed);
+}
+
+fn wideband() -> bool {
+    WIDEBAND.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Codec {
     Pcmu,
     Pcma,
-    Amr { modes: u8 },
+    /// AMR-NB, octet-aligned. Bit `n` of `modes` allows mode `n` (0..=7).
+    Amr {
+        modes: u16,
+    },
+    /// AMR-WB, octet-aligned. Bit `n` of `modes` allows mode `n` (0..=8).
+    AmrWb {
+        modes: u16,
+    },
+    /// 16-bit linear PCM at 16 kHz. Local leg only (the diagnostic call records with it).
+    L16,
+}
+
+impl Codec {
+    /// RTP clock rate, which for these codecs is also the audio sample rate.
+    pub fn clock(self) -> u32 {
+        match self {
+            Self::AmrWb { .. } | Self::L16 => 16_000,
+            Self::Pcmu | Self::Pcma | Self::Amr { .. } => 8_000,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pcmu => "PCMU",
+            Self::Pcma => "PCMA",
+            Self::Amr { .. } => "AMR",
+            Self::AmrWb { .. } => "AMR-WB",
+            Self::L16 => "L16",
+        }
+    }
+
+    /// Payload number this proxy uses when it offers the codec.
+    fn offered_pt(self) -> Option<u8> {
+        match self {
+            Self::Pcmu => Some(0),
+            Self::Amr { .. } => Some(AMR_PT),
+            Self::AmrWb { .. } => Some(AMR_WB_PT),
+            Self::Pcma | Self::L16 => None,
+        }
+    }
+
+    fn kind(self) -> u8 {
+        match self {
+            Self::Pcmu => 0,
+            Self::Pcma => 1,
+            Self::Amr { .. } => 2,
+            Self::AmrWb { .. } => 3,
+            Self::L16 => 4,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,7 +126,7 @@ pub struct Description {
     pub audio: Audio,
     pub events: Option<u8>,
     direction: Direction,
-    alternate_audio: Option<Audio>,
+    alternates: [Option<Audio>; 3],
     answer_to_offer: bool,
 }
 
@@ -75,22 +140,22 @@ impl Description {
     }
 
     pub fn received_codec(self, pt: u8) -> Option<Codec> {
-        let codecs = [Some(self.audio), self.alternate_audio];
-        let audio = codecs.into_iter().flatten().find(|audio| audio.pt == pt);
+        let codecs = || std::iter::once(self.audio).chain(self.alternates.into_iter().flatten());
+        let audio = codecs().find(|audio| audio.pt == pt);
         audio.map(|audio| audio.codec).or_else(|| {
             // An answer can assign a different payload number for the same codec.
-            codecs.into_iter().flatten().find_map(|audio| {
-                let offered_pt = match audio.codec {
-                    Codec::Pcmu => 0,
-                    Codec::Amr { .. } => AMR_PT,
-                    Codec::Pcma => return None,
-                };
-                (self.answer_to_offer && offered_pt == pt).then_some(audio.codec)
+            codecs().find_map(|audio| {
+                (self.answer_to_offer && audio.codec.offered_pt() == Some(pt))
+                    .then_some(audio.codec)
             })
         })
     }
 
     pub fn parse(body: &[u8], side: Side, answer_to_offer: bool) -> Result<Self> {
+        Self::parse_with(body, side, answer_to_offer, wideband())
+    }
+
+    fn parse_with(body: &[u8], side: Side, answer_to_offer: bool, wideband: bool) -> Result<Self> {
         let sdp = std::str::from_utf8(body).context("invalid SDP text")?;
         ensure!(
             sdp.lines().next().is_some_and(|line| line.trim() == "v=0"),
@@ -191,8 +256,14 @@ impl Description {
                 }
                 96..=127 if mapped(pt, "PCMU/8000") => Codec::Pcmu,
                 96..=127 if side == Side::Upstream && mapped(pt, "AMR/8000") => Codec::Amr {
-                    modes: amr_modes(fmtp.get(&pt).copied().unwrap_or_default())?,
+                    modes: amr_modes(fmtp.get(&pt).copied().unwrap_or_default(), 7)?,
                 },
+                96..=127 if side == Side::Upstream && wideband && mapped(pt, "AMR-WB/16000") => {
+                    Codec::AmrWb {
+                        modes: amr_modes(fmtp.get(&pt).copied().unwrap_or_default(), 8)?,
+                    }
+                }
+                96..=127 if side == Side::Local && mapped(pt, "L16/16000") => Codec::L16,
                 _ => return None,
             };
             Some(Audio { pt, codec })
@@ -202,23 +273,26 @@ impl Description {
             Side::Upstream => "IMS SDP has no supported audio format",
         })?;
         // Our answer to an incoming offer advertises one codec. An answer to our
-        // two-codec IMS offer can keep both and switch between them during the call.
-        let alternate_audio = if side == Side::Upstream && answer_to_offer {
-            formats.find(|other| {
-                matches!(
-                    (audio.codec, other.codec),
-                    (Codec::Pcmu, Codec::Amr { .. }) | (Codec::Amr { .. }, Codec::Pcmu)
-                )
-            })
-        } else {
-            None
-        };
+        // multi-codec IMS offer can keep several and switch between them during the call.
+        let mut alternates = [None; 3];
+        if side == Side::Upstream && answer_to_offer {
+            let mut seen = vec![audio.codec.kind()];
+            for (slot, other) in alternates.iter_mut().zip(formats.filter(|other| {
+                let new = !seen.contains(&other.codec.kind()) && other.codec != Codec::Pcma;
+                if new {
+                    seen.push(other.codec.kind());
+                }
+                new
+            })) {
+                *slot = Some(other);
+            }
+        }
         Ok(Self {
             remote,
             audio,
             events,
             direction,
-            alternate_audio,
+            alternates,
             answer_to_offer,
         })
     }
@@ -276,9 +350,11 @@ fn mono_mapping(mapping: &str, codec: &str) -> bool {
     }
 }
 
-fn amr_modes(fmtp: &str) -> Option<u8> {
+/// Parses an AMR or AMR-WB `fmtp` line into a mode bitmask. Only the octet-aligned,
+/// non-interleaved, CRC-free format is supported; `max_mode` is 7 for AMR and 8 for AMR-WB.
+fn amr_modes(fmtp: &str, max_mode: u8) -> Option<u16> {
     let mut octets = false;
-    let mut modes = u8::MAX;
+    let mut modes = ALL_MODES;
     for part in fmtp.split(';') {
         let Some((key, value)) = part.trim().split_once('=') else {
             continue;
@@ -290,7 +366,7 @@ fn amr_modes(fmtp: &str) -> Option<u8> {
                 modes = 0;
                 for value in value.split(',') {
                     let value = value.trim().parse::<u8>().ok()?;
-                    if value > 7 {
+                    if value > max_mode {
                         return None;
                     }
                     modes |= 1 << value;
@@ -303,20 +379,42 @@ fn amr_modes(fmtp: &str) -> Option<u8> {
 }
 
 pub fn offer(addr: SocketAddr, side: Side) -> String {
+    offer_with(addr, side, wideband())
+}
+
+fn offer_with(addr: SocketAddr, side: Side, wideband: bool) -> String {
     let pcmu = Audio {
         pt: 0,
         codec: Codec::Pcmu,
     };
     let amr = Audio {
         pt: AMR_PT,
-        codec: Codec::Amr { modes: u8::MAX },
+        codec: Codec::Amr { modes: ALL_MODES },
     };
-    let codecs = if side == Side::Upstream {
-        &[amr, pcmu][..]
-    } else {
-        &[pcmu][..]
+    let amr_wb = Audio {
+        pt: AMR_WB_PT,
+        codec: Codec::AmrWb { modes: ALL_MODES },
+    };
+    let codecs = match side {
+        Side::Upstream if wideband => &[amr_wb, amr, pcmu][..],
+        Side::Upstream => &[amr, pcmu][..],
+        Side::Local => &[pcmu][..],
     };
     render(addr, codecs, Some(101), "sendrecv")
+}
+
+/// Local SDP for the diagnostic call: 16 kHz linear PCM, so a wideband call is recorded
+/// at full bandwidth.
+pub fn offer_l16(addr: SocketAddr) -> String {
+    render(
+        addr,
+        &[Audio {
+            pt: L16_PT,
+            codec: Codec::L16,
+        }],
+        None,
+        "sendrecv",
+    )
 }
 
 fn render(addr: SocketAddr, codecs: &[Audio], events: Option<u8>, direction: &str) -> String {
@@ -335,16 +433,11 @@ fn render(addr: SocketAddr, codecs: &[Audio], events: Option<u8>, direction: &st
     }
     sdp.push_str("\r\n");
     for Audio { pt, codec } in codecs {
-        let name = match codec {
-            Codec::Pcmu => "PCMU",
-            Codec::Pcma => "PCMA",
-            Codec::Amr { .. } => "AMR",
-        };
-        let _ = write!(sdp, "a=rtpmap:{pt} {name}/8000\r\n");
-        if let Codec::Amr { modes } = codec {
+        let _ = write!(sdp, "a=rtpmap:{pt} {}/{}\r\n", codec.name(), codec.clock());
+        if let Codec::Amr { modes } | Codec::AmrWb { modes } = codec {
             let _ = write!(sdp, "a=fmtp:{pt} octet-align=1");
-            if *modes != u8::MAX {
-                let modes = (0..8)
+            if *modes != ALL_MODES {
+                let modes = (0..9)
                     .filter(|mode| modes & (1 << mode) != 0)
                     .map(|mode| mode.to_string())
                     .collect::<Vec<_>>()
@@ -387,11 +480,11 @@ mod tests {
             );
         }
 
-        let offer = offer("[::1]:52000".parse()?, Side::Upstream);
+        let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, false);
         assert!(offer.contains("m=audio 52000 RTP/AVP 118 0 101\r\n"));
         assert!(offer.contains("a=fmtp:118 octet-align=1\r\n"));
         let ims = b"v=0\r\nc=IN IP6 ::1\r\nm=audio 6000 RTP/AVP 110 0\r\na=rtpmap:110 AMR/8000/1\r\na=fmtp:110 octet-align=1;mode-set=2\r\n";
-        let parsed = Description::parse(ims, Side::Upstream, true)?;
+        let parsed = Description::parse_with(ims, Side::Upstream, true, false)?;
         let amr = Codec::Amr { modes: 1 << 2 };
         assert_eq!(
             parsed.audio,
@@ -409,7 +502,7 @@ mod tests {
     #[test]
     fn update_answer_bumps_version_and_meets_preconditions() -> Result<()> {
         let update = b"v=0\r\no=- 5 6 IN IP6 ::2\r\ns=-\r\nc=IN IP6 ::2\r\nt=0 0\r\nm=audio 7000 RTP/AVP 118 101\r\na=rtpmap:118 AMR/8000\r\na=fmtp:118 octet-align=1;mode-set=7\r\na=rtpmap:101 telephone-event/8000\r\na=curr:qos local sendrecv\r\na=curr:qos remote none\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\na=sendrecv\r\n";
-        let offer = Description::parse(update, Side::Upstream, false)?;
+        let offer = Description::parse_with(update, Side::Upstream, false, true)?;
         assert_eq!(offer.remote, "[::2]:7000".parse()?);
         let answer = offer.answer_update("[::1]:52000".parse()?, 2, update);
         assert!(answer.contains("o=JioCall 1 2 IN IP6 ::1\r\n"));
@@ -423,12 +516,82 @@ mod tests {
             assert!(answer.contains(line), "missing {line:?} in {answer}");
         }
         let plain = b"v=0\r\nc=IN IP6 ::2\r\nm=audio 7000 RTP/AVP 0\r\n";
-        let answer = Description::parse(plain, Side::Upstream, false)?.answer_update(
+        let answer = Description::parse_with(plain, Side::Upstream, false, true)?.answer_update(
             "[::1]:52000".parse()?,
             3,
             plain,
         );
         assert!(!answer.contains("qos"));
+        Ok(())
+    }
+
+    #[test]
+    fn wideband_offer_lists_amr_wb_first() -> Result<()> {
+        let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, true);
+        assert!(
+            offer.contains("m=audio 52000 RTP/AVP 96 118 0 101\r\n"),
+            "{offer}"
+        );
+        assert!(offer.contains("a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1\r\n"));
+        assert!(offer.contains("a=rtpmap:118 AMR/8000\r\na=fmtp:118 octet-align=1\r\n"));
+        let local = offer_with("192.0.2.1:4000".parse()?, Side::Local, true);
+        assert!(local.contains("m=audio 4000 RTP/AVP 0 101\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn jio_wideband_update_is_answered_in_kind() -> Result<()> {
+        // The UPDATE Jio sent during a Jio-to-Jio call (2026-12-07 trace).
+        let update = b"v=0\r\no=- 1 2 IN IP6 2405:200:340:267:21::21\r\ns=-\r\nc=IN IP6 2405:200:340:267:21::21\r\nt=0 0\r\nm=audio 10930 RTP/AVP 96\r\na=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;mode-set=0,1,2,3;mode-change-capability=2\r\na=sendrecv\r\n";
+        let offer = Description::parse_with(update, Side::Upstream, false, true)?;
+        assert_eq!(
+            offer.audio,
+            Audio {
+                pt: 96,
+                codec: Codec::AmrWb { modes: 0b1111 }
+            }
+        );
+        let answer = offer.answer_update("[::1]:52000".parse()?, 2, update);
+        assert!(answer.contains("m=audio 52000 RTP/AVP 96\r\n"), "{answer}");
+        assert!(
+            answer.contains(
+                "a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1; mode-set=0,1,2,3\r\n"
+            )
+        );
+        // With AMR-WB turned off the same offer has nothing we can take.
+        assert!(Description::parse_with(update, Side::Upstream, false, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn answer_keeps_every_offered_codec_for_mid_call_switches() -> Result<()> {
+        let answer = b"v=0\r\nc=IN IP6 ::2\r\nm=audio 7000 RTP/AVP 96 118 0 101\r\na=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1\r\na=rtpmap:118 AMR/8000\r\na=fmtp:118 octet-align=1\r\na=rtpmap:101 telephone-event/8000\r\n";
+        let parsed = Description::parse_with(answer, Side::Upstream, true, true)?;
+        assert_eq!(
+            parsed.received_codec(96),
+            Some(Codec::AmrWb { modes: ALL_MODES })
+        );
+        assert_eq!(
+            parsed.received_codec(118),
+            Some(Codec::Amr { modes: ALL_MODES })
+        );
+        assert_eq!(parsed.received_codec(0), Some(Codec::Pcmu));
+        assert_eq!(parsed.events, Some(101));
+        // AMR-WB mode 8 is valid; mode 9 (SID) is not a mode-set value.
+        let bad = b"v=0\r\nc=IN IP6 ::2\r\nm=audio 7000 RTP/AVP 96\r\na=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;mode-set=9\r\n";
+        assert!(Description::parse_with(bad, Side::Upstream, true, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_l16_is_accepted_for_the_diagnostic_leg() -> Result<()> {
+        let sdp = offer_l16("127.0.0.1:4000".parse()?);
+        assert!(
+            sdp.contains("m=audio 4000 RTP/AVP 97\r\na=rtpmap:97 L16/16000\r\n"),
+            "{sdp}"
+        );
+        let parsed = Description::parse(sdp.as_bytes(), Side::Local, false)?;
+        assert_eq!(parsed.audio.codec, Codec::L16);
         Ok(())
     }
 }

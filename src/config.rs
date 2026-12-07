@@ -159,6 +159,10 @@ pub struct Network {
     pub instance: Option<String>,
     pub insecure: bool,
     pub debug_register: bool,
+    /// Log every SIP message on the IMS leg (`SIP_DEBUG=1`).
+    pub debug_sip: bool,
+    /// Offer and accept AMR-WB on the IMS leg (`AMR_WB`, default on; `AMR_WB=0` turns it off).
+    pub amr_wb: bool,
 }
 
 impl Network {
@@ -180,6 +184,8 @@ impl Network {
             instance,
             insecure: insecure_tls()?,
             debug_register: optional("SIP_DEBUG_REGISTER").as_deref() == Some("1"),
+            debug_sip: optional("SIP_DEBUG").as_deref() == Some("1"),
+            amr_wb: optional("AMR_WB").as_deref() != Some("0"),
         })
     }
 }

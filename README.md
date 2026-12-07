@@ -17,7 +17,7 @@ device on your LAN — transcoding the audio for you.
   Your SIP phone                 jiofiber-sip-proxy                 Jio IMS (VoLTE core)
   ──────────────                 ──────────────────                 ────────────────────
   SIP over UDP        ◄───────►   back-to-back UA    ◄──────────►   SIP over IPv6 + TLS
-  audio: PCMU/G.711   ◄───────►   transcode audio    ◄──────────►   audio: AMR-NB
+  audio: PCMU/G.711   ◄───────►   transcode audio    ◄──────────►   audio: AMR-WB / AMR-NB
                                         │
                                    fetch + refresh
                                    credentials from Jio CCS/ACS
@@ -28,7 +28,7 @@ It runs in **two phases**:
 1. **Provisioning** *(automatic)* — impersonates your ONT to Jio's CCS and ACS servers
    to fetch your SIP credentials, and refreshes them when they rotate.
 2. **Bridge** — registers to IMS as your line and relays each call between your phone
-   (SIP/UDP, G.711) and IMS (SIP/TLS over IPv6, AMR-NB), one active call at a time.
+   (SIP/UDP, G.711) and IMS (SIP/TLS over IPv6, AMR-WB or AMR-NB), one active call at a time.
 
 What Jio's IMS actually checks, and which parts of the ONT identity it ignores, is written up in
 [docs/IMS_REQUIREMENTS.md](docs/IMS_REQUIREMENTS.md).
@@ -196,8 +196,9 @@ starting (see [Troubleshooting](#troubleshooting)).
 
 ### Native build
 
-Install Rust, Clang/libclang, pkg-config, and the OpenCORE AMR-NB dev library
-(`libopencore-amrnb-dev` + `libssl-dev` on Debian; `opencore-amr` via Homebrew). Then:
+Install Rust, Clang/libclang, pkg-config, and the AMR codec dev libraries
+(`libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libssl-dev` on Debian;
+`opencore-amr vo-amrwbenc` via Homebrew). Then:
 
 ```sh
 cargo build --release --locked
@@ -283,6 +284,8 @@ discovers from the ONT and applies config live (no restart).
 | `DEST_TO_LOCAL` | — | Inbound call destination, e.g. `sip:1001@192.168.1.10:5060` or `192.168.1.10:5060`. Without it, the proxy is outbound-only |
 | `TLS_INSECURE` | `0` | Set `1` to skip IMS TLS certificate validation (for private/self-signed ISP endpoints) |
 | `SIP_DEBUG_REGISTER` | — | Set `1` to log outgoing `REGISTER` messages (includes identities and Digest auth) |
+| `SIP_DEBUG` | — | Set `1` to log every SIP message on the IMS leg, both directions (includes identities and Digest auth) |
+| `AMR_WB` | `1` | AMR-WB on the IMS leg. Set `0` to offer and accept AMR-NB and G.711 only |
 
 > The SIP instance id in the Contact is the device token — derived from `DEVICE_SERIAL`,
 > or taken from `DEVICE_TOKEN` if you set it.
@@ -306,8 +309,10 @@ set -a; . ./sip.env; set +a
 jiofiber-sip-proxy provision
 ```
 
-`call` places a test call (plays a melody, records incoming audio to an 8 kHz WAV,
-default `/tmp/jio_recording.wav`) — a way to verify the IMS leg without a phone.
+`call` places a test call — a way to verify the IMS leg without a phone. When answered it
+plays a melody, then a 300 Hz → 7 kHz sweep (on an AMR-WB call the sweep stays audible to
+the end; on AMR-NB it fades above about 3.4 kHz), and records the far end to a 16 kHz WAV,
+default `/tmp/jio_recording.wav`. It logs the codec IMS picks at each step.
 
 ---
 
@@ -336,10 +341,12 @@ ip -6 addr add 2405:...:1/64 dev <iface> nodad
 Dependency versions live in `Cargo.toml`, which is authoritative; this lists roles.
 SIP, SDP, RTP, TR-069, and Digest are implemented in this repository, not from a library.
 
-**System C library** — the only non-Rust component:
+**System C libraries** — the only non-Rust components, linked over FFI with bindings
+generated at build time by `bindgen`:
 
-- **OpenCORE AMR-NB** (`libopencore-amrnb`) — the AMR-NB audio codec, linked over FFI
-  with bindings generated at build time by `bindgen`. Ships as `libopencore-amrnb.so.0`.
+- **OpenCORE AMR-NB** (`libopencore-amrnb`) — AMR-NB encoder and decoder. Ships as `libopencore-amrnb.so.0`.
+- **OpenCORE AMR-WB** (`libopencore-amrwb`) — AMR-WB decoder. Ships as `libopencore-amrwb.so.0`.
+- **VisualOn AMR-WB encoder** (`libvo-amrwbenc`) — AMR-WB encoder. Ships as `libvo-amrwbenc.so.0`.
 
 **Rust crates (direct):** `tokio` (async runtime), `reqwest`+rustls (CCS/ACS HTTPS),
 `native-tls`/`tokio-native-tls` (IMS SIP TLS — the P-CSCF needs a legacy OpenSSL cipher),
