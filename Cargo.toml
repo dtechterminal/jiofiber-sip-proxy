@@ -17,4 +17,5 @@ uuid = { version = "1", features = ["v4"] }
 
 [build-dependencies]
 bindgen = "0.72"
+cc = { version = "1", features = ["parallel"] }
 pkg-config = "0.3"

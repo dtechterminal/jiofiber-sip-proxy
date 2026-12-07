@@ -4,3 +4,6 @@
 !build.rs
 !src
 !src/**
+!evs
+!evs/**
+!scripts/fetch-evs.sh

@@ -8,20 +8,42 @@ use anyhow::{Context, Result, ensure};
 
 const AMR_PT: u8 = 118;
 const AMR_WB_PT: u8 = 96;
+const EVS_PT: u8 = 110;
 pub const L16_PT: u8 = 97;
 /// No `mode-set` restriction: every mode of the codec is allowed.
 pub const ALL_MODES: u16 = u16::MAX;
 
 static WIDEBAND: AtomicBool = AtomicBool::new(true);
+static EVS: AtomicBool = AtomicBool::new(true);
 
-/// Whether AMR-WB is offered to and accepted from IMS (`AMR_WB`, on by default).
-pub fn set_wideband(enabled: bool) {
-    WIDEBAND.store(enabled, Ordering::Relaxed);
+/// Which codecs beyond AMR-NB and G.711 are offered to and accepted from IMS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Prefs {
+    /// AMR-WB (`AMR_WB`, on by default).
+    pub amr_wb: bool,
+    /// EVS (`EVS`, on by default).
+    pub evs: bool,
 }
 
-fn wideband() -> bool {
-    WIDEBAND.load(Ordering::Relaxed)
+impl Prefs {
+    pub fn set(self) {
+        WIDEBAND.store(self.amr_wb, Ordering::Relaxed);
+        EVS.store(self.evs, Ordering::Relaxed);
+    }
+
+    fn current() -> Self {
+        Self {
+            amr_wb: WIDEBAND.load(Ordering::Relaxed),
+            evs: EVS.load(Ordering::Relaxed),
+        }
+    }
 }
+
+/// EVS bit rates in units of 100 bit/s: 5.9 (source-controlled VBR), then the primary rates.
+const EVS_RATES: [u16; 12] = [59, 72, 80, 96, 132, 164, 244, 320, 480, 640, 960, 1280];
+/// Highest EVS rate this proxy sends: its audio is 16 kHz, where 24.4 kbit/s is plenty.
+const EVS_MAX_SEND: u16 = 244;
+const EVS_BANDS: [&str; 4] = ["nb", "wb", "swb", "fb"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Codec {
@@ -37,13 +59,21 @@ pub enum Codec {
     },
     /// 16-bit linear PCM at 16 kHz. Local leg only (the diagnostic call records with it).
     L16,
+    /// EVS (3GPP TS 26.445 payload format). `br` is the allowed bit-rate range in units of
+    /// 100 bit/s and `bw` the allowed bandwidth range (0 nb, 1 wb, 2 swb, 3 fb), both for
+    /// what the far end receives; `hf_only` means header-full payloads only.
+    Evs {
+        br: (u16, u16),
+        bw: (u8, u8),
+        hf_only: bool,
+    },
 }
 
 impl Codec {
     /// RTP clock rate, which for these codecs is also the audio sample rate.
     pub fn clock(self) -> u32 {
         match self {
-            Self::AmrWb { .. } | Self::L16 => 16_000,
+            Self::AmrWb { .. } | Self::L16 | Self::Evs { .. } => 16_000,
             Self::Pcmu | Self::Pcma | Self::Amr { .. } => 8_000,
         }
     }
@@ -55,6 +85,39 @@ impl Codec {
             Self::Amr { .. } => "AMR",
             Self::AmrWb { .. } => "AMR-WB",
             Self::L16 => "L16",
+            Self::Evs { .. } => "EVS",
+        }
+    }
+
+    /// What this proxy offers for EVS: 5.9 to 24.4 kbit/s, narrowband to super-wideband.
+    const EVS_OFFER: Self = Self::Evs {
+        br: (59, EVS_MAX_SEND),
+        bw: (0, 2),
+        hf_only: false,
+    };
+
+    /// The EVS bit rate to send, in bit/s: the highest primary rate the far end accepts,
+    /// up to 24.4 kbit/s. `None` when it only accepts 5.9 kbit/s VBR, which is not sent.
+    pub fn evs_rate(self) -> Option<u32> {
+        let Self::Evs {
+            br: (low, high), ..
+        } = self
+        else {
+            return None;
+        };
+        EVS_RATES[1..]
+            .iter()
+            .copied()
+            .filter(|&rate| rate >= low && rate <= high.min(EVS_MAX_SEND))
+            .max()
+            .map(|rate| u32::from(rate) * 100)
+    }
+
+    /// The widest EVS bandwidth to send (0 nb, 1 wb): this proxy's audio is 16 kHz.
+    pub fn evs_band(self) -> u8 {
+        match self {
+            Self::Evs { bw: (_, high), .. } => high.min(1),
+            _ => 0,
         }
     }
 
@@ -64,6 +127,7 @@ impl Codec {
             Self::Pcmu => Some(0),
             Self::Amr { .. } => Some(AMR_PT),
             Self::AmrWb { .. } => Some(AMR_WB_PT),
+            Self::Evs { .. } => Some(EVS_PT),
             Self::Pcma | Self::L16 => None,
         }
     }
@@ -75,6 +139,7 @@ impl Codec {
             Self::Amr { .. } => 2,
             Self::AmrWb { .. } => 3,
             Self::L16 => 4,
+            Self::Evs { .. } => 5,
         }
     }
 }
@@ -152,10 +217,10 @@ impl Description {
     }
 
     pub fn parse(body: &[u8], side: Side, answer_to_offer: bool) -> Result<Self> {
-        Self::parse_with(body, side, answer_to_offer, wideband())
+        Self::parse_with(body, side, answer_to_offer, Prefs::current())
     }
 
-    fn parse_with(body: &[u8], side: Side, answer_to_offer: bool, wideband: bool) -> Result<Self> {
+    fn parse_with(body: &[u8], side: Side, answer_to_offer: bool, prefs: Prefs) -> Result<Self> {
         let sdp = std::str::from_utf8(body).context("invalid SDP text")?;
         ensure!(
             sdp.lines().next().is_some_and(|line| line.trim() == "v=0"),
@@ -258,7 +323,12 @@ impl Description {
                 96..=127 if side == Side::Upstream && mapped(pt, "AMR/8000") => Codec::Amr {
                     modes: amr_modes(fmtp.get(&pt).copied().unwrap_or_default(), 7)?,
                 },
-                96..=127 if side == Side::Upstream && wideband && mapped(pt, "AMR-WB/16000") => {
+                96..=127 if side == Side::Upstream && prefs.evs && mapped(pt, "EVS/16000") => {
+                    evs_params(fmtp.get(&pt).copied().unwrap_or_default())?
+                }
+                96..=127
+                    if side == Side::Upstream && prefs.amr_wb && mapped(pt, "AMR-WB/16000") =>
+                {
                     Codec::AmrWb {
                         modes: amr_modes(fmtp.get(&pt).copied().unwrap_or_default(), 8)?,
                     }
@@ -378,11 +448,62 @@ fn amr_modes(fmtp: &str, max_mode: u8) -> Option<u16> {
     (octets && modes != 0).then_some(modes)
 }
 
-pub fn offer(addr: SocketAddr, side: Side) -> String {
-    offer_with(addr, side, wideband())
+/// Parses EVS `fmtp` parameters (TS 26.445 A.3). Returns `None` for sessions this proxy
+/// cannot serve: AMR-WB IO start mode, or only 5.9 kbit/s VBR.
+fn evs_params(fmtp: &str) -> Option<Codec> {
+    fn rates(value: &str) -> Option<(u16, u16)> {
+        let rate = |text: &str| {
+            let tenths = (text.trim().parse::<f32>().ok()? * 10.0).round() as u16;
+            EVS_RATES.contains(&tenths).then_some(tenths)
+        };
+        match value.split_once('-') {
+            Some((low, high)) => Some((rate(low)?, rate(high)?)).filter(|(low, high)| low <= high),
+            None => rate(value).map(|rate| (rate, rate)),
+        }
+    }
+    fn bands(value: &str) -> Option<(u8, u8)> {
+        let band = |text: &str| {
+            let text = text.trim().to_ascii_lowercase();
+            EVS_BANDS
+                .iter()
+                .position(|name| *name == text)
+                .map(|index| index as u8)
+        };
+        match value.split_once('-') {
+            Some((low, high)) => Some((band(low)?, band(high)?)).filter(|(low, high)| low <= high),
+            None => band(value).map(|band| (band, band)),
+        }
+    }
+    let (mut br, mut br_recv, mut bw, mut bw_recv, mut hf_only) = (None, None, None, None, false);
+    for part in fmtp.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "br" => br = Some(rates(value)?),
+            "br-recv" => br_recv = Some(rates(value)?),
+            "bw" => bw = Some(bands(value)?),
+            "bw-recv" => bw_recv = Some(bands(value)?),
+            "hf-only" => hf_only = value.trim() == "1",
+            "evs-mode-switch" if value.trim() == "1" => return None,
+            _ => {}
+        }
+    }
+    let codec = Codec::Evs {
+        br: br_recv
+            .or(br)
+            .unwrap_or((EVS_RATES[0], EVS_RATES[EVS_RATES.len() - 1])),
+        bw: bw_recv.or(bw).unwrap_or((0, 3)),
+        hf_only,
+    };
+    codec.evs_rate().map(|_| codec)
 }
 
-fn offer_with(addr: SocketAddr, side: Side, wideband: bool) -> String {
+pub fn offer(addr: SocketAddr, side: Side) -> String {
+    offer_with(addr, side, Prefs::current())
+}
+
+fn offer_with(addr: SocketAddr, side: Side, prefs: Prefs) -> String {
     let pcmu = Audio {
         pt: 0,
         codec: Codec::Pcmu,
@@ -395,14 +516,30 @@ fn offer_with(addr: SocketAddr, side: Side, wideband: bool) -> String {
         pt: AMR_WB_PT,
         codec: Codec::AmrWb { modes: ALL_MODES },
     };
-    // Jio answers AMR-NB whenever the offer lists it, even after AMR-WB, and moves a call
-    // that reached AMR-WB back to NB with an UPDATE. Offered without NB, Jio-to-Jio calls
-    // stay on AMR-WB (HD); NB is still accepted when IMS offers it.
-    let codecs = match side {
-        Side::Upstream if wideband => &[amr_wb, pcmu][..],
-        Side::Upstream => &[amr, pcmu][..],
-        Side::Local => &[pcmu][..],
+    let evs = Audio {
+        pt: EVS_PT,
+        codec: Codec::EVS_OFFER,
     };
+    // Jio picks the first codec it shares with the far end: EVS gives HD+ on a Jio-to-Jio
+    // call. It answers AMR-NB whenever the offer lists it, even after AMR-WB, and moves a
+    // call that reached AMR-WB back to NB with an UPDATE; offered without NB, a Jio-to-Jio
+    // call stays on AMR-WB (HD). NB is still accepted when IMS offers it.
+    let mut codecs = Vec::new();
+    match side {
+        Side::Upstream => {
+            if prefs.evs {
+                codecs.push(evs);
+            }
+            if prefs.amr_wb {
+                codecs.push(amr_wb);
+            } else {
+                codecs.push(amr);
+            }
+            codecs.push(pcmu);
+        }
+        Side::Local => codecs.push(pcmu),
+    }
+    let codecs = &codecs[..];
     render(addr, codecs, Some(101), "sendrecv")
 }
 
@@ -449,6 +586,33 @@ fn render(addr: SocketAddr, codecs: &[Audio], events: Option<u8>, direction: &st
             }
             sdp.push_str("\r\n");
         }
+        if let Codec::Evs {
+            br: (low, high),
+            bw: (narrow, wide),
+            hf_only,
+        } = codec
+        {
+            let rate = |rate: u16| {
+                if rate.is_multiple_of(10) {
+                    (rate / 10).to_string()
+                } else {
+                    format!("{}.{}", rate / 10, rate % 10)
+                }
+            };
+            let mut br = rate(*low);
+            if high != low {
+                br = format!("{br}-{}", rate(*high));
+            }
+            let mut bw = EVS_BANDS[usize::from(*narrow)].to_owned();
+            if wide != narrow {
+                bw = format!("{bw}-{}", EVS_BANDS[usize::from(*wide)]);
+            }
+            let _ = write!(sdp, "a=fmtp:{pt} br={br}; bw={bw}; max-red=0");
+            if *hf_only {
+                sdp.push_str("; hf-only=1");
+            }
+            sdp.push_str("\r\n");
+        }
     }
     if let Some(pt) = events {
         let _ = write!(
@@ -463,6 +627,19 @@ fn render(addr: SocketAddr, codecs: &[Audio], events: Option<u8>, direction: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NB: Prefs = Prefs {
+        amr_wb: false,
+        evs: false,
+    };
+    const WB: Prefs = Prefs {
+        amr_wb: true,
+        evs: false,
+    };
+    const ALL: Prefs = Prefs {
+        amr_wb: true,
+        evs: true,
+    };
 
     #[test]
     fn local_pcmu_and_ims_amr_are_negotiated_independently() -> Result<()> {
@@ -483,11 +660,11 @@ mod tests {
             );
         }
 
-        let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, false);
+        let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, NB);
         assert!(offer.contains("m=audio 52000 RTP/AVP 118 0 101\r\n"));
         assert!(offer.contains("a=fmtp:118 octet-align=1\r\n"));
         let ims = b"v=0\r\nc=IN IP6 ::1\r\nm=audio 6000 RTP/AVP 110 0\r\na=rtpmap:110 AMR/8000/1\r\na=fmtp:110 octet-align=1;mode-set=2\r\n";
-        let parsed = Description::parse_with(ims, Side::Upstream, true, false)?;
+        let parsed = Description::parse_with(ims, Side::Upstream, true, NB)?;
         let amr = Codec::Amr { modes: 1 << 2 };
         assert_eq!(
             parsed.audio,
@@ -505,7 +682,7 @@ mod tests {
     #[test]
     fn update_answer_bumps_version_and_meets_preconditions() -> Result<()> {
         let update = b"v=0\r\no=- 5 6 IN IP6 ::2\r\ns=-\r\nc=IN IP6 ::2\r\nt=0 0\r\nm=audio 7000 RTP/AVP 118 101\r\na=rtpmap:118 AMR/8000\r\na=fmtp:118 octet-align=1;mode-set=7\r\na=rtpmap:101 telephone-event/8000\r\na=curr:qos local sendrecv\r\na=curr:qos remote none\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\na=sendrecv\r\n";
-        let offer = Description::parse_with(update, Side::Upstream, false, true)?;
+        let offer = Description::parse_with(update, Side::Upstream, false, WB)?;
         assert_eq!(offer.remote, "[::2]:7000".parse()?);
         let answer = offer.answer_update("[::1]:52000".parse()?, 2, update);
         assert!(answer.contains("o=JioCall 1 2 IN IP6 ::1\r\n"));
@@ -519,7 +696,7 @@ mod tests {
             assert!(answer.contains(line), "missing {line:?} in {answer}");
         }
         let plain = b"v=0\r\nc=IN IP6 ::2\r\nm=audio 7000 RTP/AVP 0\r\n";
-        let answer = Description::parse_with(plain, Side::Upstream, false, true)?.answer_update(
+        let answer = Description::parse_with(plain, Side::Upstream, false, WB)?.answer_update(
             "[::1]:52000".parse()?,
             3,
             plain,
@@ -530,14 +707,14 @@ mod tests {
 
     #[test]
     fn wideband_offer_leaves_out_amr_nb() -> Result<()> {
-        let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, true);
+        let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, WB);
         assert!(
             offer.contains("m=audio 52000 RTP/AVP 96 0 101\r\n"),
             "{offer}"
         );
         assert!(offer.contains("a=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1\r\n"));
         assert!(!offer.contains("AMR/8000"), "{offer}");
-        let local = offer_with("192.0.2.1:4000".parse()?, Side::Local, true);
+        let local = offer_with("192.0.2.1:4000".parse()?, Side::Local, WB);
         assert!(local.contains("m=audio 4000 RTP/AVP 0 101\r\n"));
         Ok(())
     }
@@ -546,7 +723,7 @@ mod tests {
     fn jio_wideband_update_is_answered_in_kind() -> Result<()> {
         // The UPDATE Jio sent during a Jio-to-Jio call (2026-12-07 trace).
         let update = b"v=0\r\no=- 1 2 IN IP6 2405:200:340:267:21::21\r\ns=-\r\nc=IN IP6 2405:200:340:267:21::21\r\nt=0 0\r\nm=audio 10930 RTP/AVP 96\r\na=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;mode-set=0,1,2,3;mode-change-capability=2\r\na=sendrecv\r\n";
-        let offer = Description::parse_with(update, Side::Upstream, false, true)?;
+        let offer = Description::parse_with(update, Side::Upstream, false, WB)?;
         assert_eq!(
             offer.audio,
             Audio {
@@ -562,14 +739,14 @@ mod tests {
             )
         );
         // With AMR-WB turned off the same offer has nothing we can take.
-        assert!(Description::parse_with(update, Side::Upstream, false, false).is_err());
+        assert!(Description::parse_with(update, Side::Upstream, false, NB).is_err());
         Ok(())
     }
 
     #[test]
     fn answer_keeps_every_offered_codec_for_mid_call_switches() -> Result<()> {
         let answer = b"v=0\r\nc=IN IP6 ::2\r\nm=audio 7000 RTP/AVP 96 118 0 101\r\na=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1\r\na=rtpmap:118 AMR/8000\r\na=fmtp:118 octet-align=1\r\na=rtpmap:101 telephone-event/8000\r\n";
-        let parsed = Description::parse_with(answer, Side::Upstream, true, true)?;
+        let parsed = Description::parse_with(answer, Side::Upstream, true, WB)?;
         assert_eq!(
             parsed.received_codec(96),
             Some(Codec::AmrWb { modes: ALL_MODES })
@@ -582,7 +759,7 @@ mod tests {
         assert_eq!(parsed.events, Some(101));
         // AMR-WB mode 8 is valid; mode 9 (SID) is not a mode-set value.
         let bad = b"v=0\r\nc=IN IP6 ::2\r\nm=audio 7000 RTP/AVP 96\r\na=rtpmap:96 AMR-WB/16000\r\na=fmtp:96 octet-align=1;mode-set=9\r\n";
-        assert!(Description::parse_with(bad, Side::Upstream, true, true).is_err());
+        assert!(Description::parse_with(bad, Side::Upstream, true, WB).is_err());
         Ok(())
     }
 
@@ -596,5 +773,76 @@ mod tests {
         let parsed = Description::parse(sdp.as_bytes(), Side::Local, false)?;
         assert_eq!(parsed.audio.codec, Codec::L16);
         Ok(())
+    }
+
+    #[test]
+    fn evs_is_offered_first_when_enabled() -> Result<()> {
+        let offer = offer_with("[::1]:52000".parse()?, Side::Upstream, ALL);
+        assert!(
+            offer.contains("m=audio 52000 RTP/AVP 110 96 0 101\r\n"),
+            "{offer}"
+        );
+        assert!(offer.contains(
+            "a=rtpmap:110 EVS/16000\r\na=fmtp:110 br=5.9-24.4; bw=nb-swb; max-red=0\r\na=rtpmap:96 AMR-WB/16000\r\n"
+        ));
+        let local = offer_with("192.0.2.1:4000".parse()?, Side::Local, ALL);
+        assert!(!local.contains("EVS"));
+        Ok(())
+    }
+
+    #[test]
+    fn jio_evs_answer_and_update_are_accepted() -> Result<()> {
+        // Jio's 183 to an EVS-first offer during a Jio-to-Jio call (2026-12-07 trace).
+        let answer = b"v=0\r\nc=IN IP6 2405:200:615:1586::11\r\nm=audio 63476 RTP/AVP 110 101\r\nb=AS:50\r\na=rtpmap:110 EVS/16000\r\na=fmtp:110 bw=nb-swb;br=5.9-24.4;max-red=0;evs-mode-switch=0;cmr=-1\r\na=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=sendrecv\r\n";
+        let parsed = Description::parse_with(answer, Side::Upstream, true, ALL)?;
+        let evs = Codec::Evs {
+            br: (59, 244),
+            bw: (0, 2),
+            hf_only: false,
+        };
+        assert_eq!(
+            parsed.audio,
+            Audio {
+                pt: 110,
+                codec: evs
+            }
+        );
+        assert_eq!(evs.evs_rate(), Some(24_400));
+        assert_eq!(evs.evs_band(), 1);
+        assert_eq!(parsed.events, Some(101));
+        // The same SDP arrives as an UPDATE offer; the answer keeps EVS.
+        let offer = Description::parse_with(answer, Side::Upstream, false, ALL)?;
+        let reply = offer.answer_update("[::1]:52000".parse()?, 3, answer);
+        assert!(
+            reply.contains("m=audio 52000 RTP/AVP 110 101\r\n"),
+            "{reply}"
+        );
+        assert!(reply.contains(
+            "a=rtpmap:110 EVS/16000\r\na=fmtp:110 br=5.9-24.4; bw=nb-swb; max-red=0\r\n"
+        ));
+        // With EVS turned off it is not accepted.
+        assert!(Description::parse_with(answer, Side::Upstream, true, WB).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn evs_parameters_choose_what_to_send() {
+        let rate = |fmtp: &str| evs_params(fmtp).and_then(Codec::evs_rate);
+        assert_eq!(rate(""), Some(24_400));
+        assert_eq!(rate("br=9.6-13.2"), Some(13_200));
+        assert_eq!(rate("br=13.2"), Some(13_200));
+        assert_eq!(rate("br=13.2-128; br-recv=7.2-16.4"), Some(16_400));
+        assert_eq!(rate("br=5.9"), None);
+        assert_eq!(rate("br=24.4; evs-mode-switch=1"), None);
+        assert_eq!(rate("br=12"), None);
+        assert_eq!(evs_params("bw=nb").map(Codec::evs_band), Some(0));
+        assert_eq!(
+            evs_params("hf-only=1; bw=swb"),
+            Some(Codec::Evs {
+                br: (59, 1280),
+                bw: (2, 2),
+                hf_only: true
+            })
+        );
     }
 }
