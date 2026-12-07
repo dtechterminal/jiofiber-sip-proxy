@@ -30,6 +30,9 @@ It runs in **two phases**:
 2. **Bridge** — registers to IMS as your line and relays each call between your phone
    (SIP/UDP, G.711) and IMS (SIP/TLS over IPv6, AMR-NB), one active call at a time.
 
+What Jio's IMS actually checks, and which parts of the ONT identity it ignores, is written up in
+[docs/IMS_REQUIREMENTS.md](docs/IMS_REQUIREMENTS.md).
+
 For a deeper walkthrough of the internals, see the source — `bridge.rs` (call state
 machine), `upstream.rs` (IMS link + P-CSCF discovery), `provisioner.rs` (CCS/ACS),
 `rtp.rs` (audio relay/transcode).
@@ -316,6 +319,7 @@ default `/tmp/jio_recording.wav`) — a way to verify the IMS leg without a phon
 | `CCS request failed … Connection reset by peer` | Either the wrong `DEVICE_MSISDN`, a source address **not** in your line's `/64`, or Jio throttling after rapid retries — wait and retry |
 | Provisioning fails but the network looks right | Double-check `DEVICE_SERIAL` and `TR069_PASSWORD` |
 | No audio, one-way audio, or codec errors | Set the phone to **PCMU** first; ensure `LOCAL_ADVERTISE_IP` is reachable from the phone and RTP isn't firewalled |
+| `483 Too Many Hops - P - 16027` on every REGISTER | Not a rate limit: Jio sends this to any REGISTER **without an `Authorization` header**. The proxy sends a pre-emptive one; if you changed the REGISTER code, put it back. See [docs/IMS_REQUIREMENTS.md](docs/IMS_REQUIREMENTS.md) |
 | IMS TLS handshake fails | Try `TLS_INSECURE=1` if your P-CSCF presents a private certificate |
 | The phone registers but your ONT's line stops working | Expected: IMS allows one registration per identity. The proxy and the ONT share the same line, so whichever registers last wins. Run the proxy in exactly one place |
 
