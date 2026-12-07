@@ -109,8 +109,9 @@ ip -6 addr add 2405:...:1/64 dev <iface> nodad
 
 **Release binary.** Download the archive for your architecture from
 [Releases](https://github.com/dtechterminal/jiofiber-sip-proxy/releases). It contains the binary
-(with EVS compiled in) and the three AMR libraries it links, with their copyright notices. Keep
-them together:
+(with EVS compiled in) and the three AMR libraries it links, with their copyright notices. The host
+needs glibc and OpenSSL 3 (`libssl3` on Debian and Ubuntu; most distributions have it). Keep the
+files together:
 
 ```sh
 tar -xzf jiofiber-sip-proxy-vX.Y.Z-linux-amd64.tar.gz
@@ -119,15 +120,23 @@ set -a; . /path/to/sip.env; set +a
 LD_LIBRARY_PATH=. ./jiofiber-sip-proxy
 ```
 
-**Docker.**
+**Docker (amd64).**
 
 ```sh
-docker build --platform linux/amd64 -t jiofiber-sip-proxy .                        # Intel/AMD
-docker build --platform linux/arm64 -f Dockerfile.arm64 -t jiofiber-sip-proxy .    # ARM
+docker build --platform linux/amd64 -t jiofiber-sip-proxy .
 docker run --rm --network host --env-file ./sip.env jiofiber-sip-proxy
 ```
 
 `--network host` is required: the proxy must send from your line's real addresses.
+
+**arm64.** `Dockerfile.arm64` doesn't make a runnable image. It builds the binary and its AMR
+libraries for arm64 (also from an x86 host, through emulation) and exports them to a directory you
+run like a release binary:
+
+```sh
+docker build --platform linux/arm64 -f Dockerfile.arm64 --output type=local,dest=out .
+cd out && set -a; . /path/to/sip.env; set +a && LD_LIBRARY_PATH=. ./jiofiber-sip-proxy
+```
 
 When it is ready you will see:
 
