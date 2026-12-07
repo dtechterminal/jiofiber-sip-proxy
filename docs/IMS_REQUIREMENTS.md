@@ -92,13 +92,21 @@ ACK, ..., BYE
 - **Early-dialog `UPDATE` with SDP.** Jio changes codec more than once before answering, AMR-NB → AMR-WB →
   AMR-NB. Treat each one as a new offer.
 - **Session timers** (`Require: timer` in the `200 OK`).
-- **Codecs:** Jio uses **both AMR-NB and AMR-WB**. It chose NB in the `183` even when WB was listed first.
-  On an outgoing call placed from the phone itself, Jio settled on AMR-WB. When it switches to WB it limits `mode-set=0,1,2,3` (≤ 12.65 kbit/s), so a WB encoder must respect
-  `mode-set`. On an **incoming** call from a mobile, Jio offered AMR-NB only, with PCMA, PCMU and G.729 as
-  fallbacks. The proxy offers AMR-NB + PCMU, which is enough.
+- **Codecs (Jio-to-Jio):** what Jio picks depends on the offer.
+  - If the offer lists **AMR-NB at all**, Jio answers AMR-NB in the `183`, even with AMR-WB listed first, and
+    an `UPDATE` pulls a call that reached AMR-WB back to NB. The mobile shows no HD icon.
+  - Offered **AMR-WB without AMR-NB**, the call stays on AMR-WB end to end and the mobile shows **HD**. Jio
+    limits it to `mode-set=0,1,2,3` (≤ 14.25 kbit/s), so a WB encoder must respect `mode-set`.
+  - Offered **EVS first** (`EVS/16000`, `br=5.9-24.4; bw=nb-swb`), Jio answers EVS
+    (`evs-mode-switch=0;cmr=-1`) and the mobile shows **HD+**. During ringing it may switch to AMR-WB and
+    back to EVS with `UPDATE`s.
+  - Incoming calls from a Jio mobile (VoLTE or Wi-Fi calling) offer EVS, AMR-WB and AMR-NB, in that order.
+  - The proxy offers EVS, AMR-WB and PCMU, and accepts AMR-NB whenever IMS offers it. (Verified 2026-12-07.)
+- **Codecs (Airtel):** calls to and from Airtel go through Jio's interconnect gateway. Outgoing, it answered
+  AMR-WB (`mode-set=0,2,3`) but the Airtel handset showed no HD. Incoming, it offered only narrowband codecs:
+  bandwidth-efficient AMR-NB, PCMA, PCMU and G.729. HD across that interconnect is outside the proxy's control.
 
-Not yet tested on the phone: long calls (session-timer refresh), hold and transfer, DTMF, and the
-mid-call WB ↔ NB `UPDATE` (only seen with the test UA).
+Not yet tested: long calls (session-timer refresh), hold and transfer, and DTMF.
 
 ## What this means for the proxy
 
@@ -112,5 +120,6 @@ mid-call WB ↔ NB `UPDATE` (only seen with the test UA).
 - If you see `483 Too Many Hops - P - 16027`, check that the REGISTER carries an `Authorization` header
   before assuming a Jio-side throttle.
 - A standard SIP phone with TLS, MD5 digest, 100rel, UPDATE, session timers, a pre-emptive auth header,
-  a Jio IPv6 address and **both** AMR-NB and AMR-WB can talk to Jio's IMS directly. The proxy's real value
-  is credential provisioning, and transcoding for phones that lack AMR.
+  a Jio IPv6 address and AMR-WB (or EVS) can talk to Jio's IMS directly. It also needs AMR-NB for calls
+  where IMS offers only NB, but should not offer NB itself. The proxy's real value is credential
+  provisioning, and transcoding for phones that lack these codecs.
